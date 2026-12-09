@@ -73,7 +73,7 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 |---|---|
 | `cmd/app` | Bootstrap: configuration, dependency wiring, background workers, HTTP startup and shutdown |
 | `cmd/migrate-test` | Test-database migrator: applies `db/migrations/*.up.sql` in order with pgx (no psql), refusing a database that is already migrated; used by `make test-integration` |
-| `scripts` | Go tests of `scripts/test-integration.sh` (its modes, run under `scripts/without-docker.sh`) |
+| `scripts` | Go tests of `scripts/test-integration.sh` (its modes, run under `scripts/without-docker.sh`) and of `scripts/local-services.sh` (pinned, sha256-verified local Postgres and Valkey, no Docker; cached in `.local/cache`) |
 | `internal/app` | `AuthService`, `UserService`, `RoomService`, `RaceService`, `QuickMatchService`, `FriendService`, `LeaderboardService`, `Concept2Service`, and `RunTokenCleanup` |
 | `internal/auth` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
 | `internal/concept2` | Concept2 Logbook OAuth and API client; AES-GCM token sealing |

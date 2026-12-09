@@ -62,7 +62,11 @@ func dryRun(fsys fs.FS, targets []string) (text string, problems []string) {
 	if err != nil {
 		return fail("%v", err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			problems = append(problems, fmt.Sprintf("%s: removing the dry-run sandbox failed: %v", what, err))
+		}
+	}()
 	bin := filepath.Join(dir, ".bin")
 	work := filepath.Join(dir, "work")
 	for _, d := range []string{bin, work} {

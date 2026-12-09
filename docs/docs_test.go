@@ -374,3 +374,101 @@ func TestJavaScriptTestCommand(t *testing.T) {
 		})
 	}
 }
+
+const architectureDoc = "docs/architecture.md"
+
+var diagramHeadings = []string{"## Room and race lifecycle", "## Telemetry path"}
+
+func checkArchitectureDiagrams(repo fs.FS, claude string) error {
+	// A page link reaches both diagrams. Alternatively, links can point to
+	// the two diagram headings individually.
+	var pageLinked bool
+	fragments := make(map[string]bool)
+	for _, block := range markdownSection(markdownBlocks(claude), "## Architecture") {
+		if block.fenced {
+			continue
+		}
+		for _, match := range inlineLink.FindAllStringSubmatch(strings.Join(block.lines, "\n"), -1) {
+			if strings.HasPrefix(match[0], "!") {
+				continue
+			}
+			target, u := localMarkdownTarget("CLAUDE.md", match[1])
+			if target == architectureDoc {
+				if u.Fragment == "" {
+					pageLinked = true
+				}
+				fragments[u.Fragment] = true
+			}
+		}
+	}
+	for _, heading := range diagramHeadings {
+		fragment := strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(heading, "## ")), " ", "-")
+		if !pageLinked && !fragments[fragment] {
+			return fmt.Errorf("CLAUDE.md Architecture is missing a link to %s for %s", architectureDoc, heading)
+		}
+	}
+	data, err := fs.ReadFile(repo, architectureDoc)
+	if err != nil {
+		return fmt.Errorf("CLAUDE.md Architecture link to %s: %w", architectureDoc, err)
+	}
+	blocks := markdownBlocks(string(data))
+	for _, heading := range diagramHeadings {
+		if !hasMermaidDiagram(markdownSection(blocks, heading)) {
+			return fmt.Errorf("%s: %s is missing a non-empty Mermaid diagram", architectureDoc, heading)
+		}
+	}
+	return nil
+}
+
+func hasMermaidDiagram(section []markdownBlock) bool {
+	for _, block := range section {
+		if block.fenced && block.info == "mermaid" {
+			for _, line := range block.lines {
+				line = strings.TrimSpace(line)
+				if line != "" && !strings.HasPrefix(line, "%%") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func TestArchitectureDiagrams(t *testing.T) {
+	repo := os.DirFS("..")
+	claude := readDoc(t, repo, "CLAUDE.md")
+	if err := checkArchitectureDiagrams(repo, claude); err != nil {
+		t.Fatal(err)
+	}
+	doc := readDoc(t, repo, architectureDoc)
+	for _, heading := range diagramHeadings {
+		for _, tc := range []struct{ name, replacement string }{
+			{"removed", ""},
+			{"empty", "```mermaid\n  \n```"},
+		} {
+			t.Run(heading+"/"+tc.name, func(t *testing.T) {
+				diagram := regexp.MustCompile(regexp.QuoteMeta(heading) + "\n\n(```mermaid\n(?s:.*?)\n```)")
+				match := diagram.FindStringSubmatchIndex(doc)
+				if match == nil {
+					t.Fatal("expected the real diagram to mutate")
+				}
+				changed := doc[:match[2]] + tc.replacement + doc[match[3]:]
+				fixture := fstest.MapFS{architectureDoc: {Data: []byte(changed)}}
+				if err := checkArchitectureDiagrams(fixture, claude); err == nil || !strings.Contains(err.Error(), heading+" is missing a non-empty Mermaid diagram") {
+					t.Fatalf("want a missing diagram for %s, got %v", heading, err)
+				}
+			})
+		}
+	}
+	t.Run("dangling architecture link", func(t *testing.T) {
+		changed := strings.ReplaceAll(claude, "("+architectureDoc+")", "(docs/missing-architecture.md)")
+		if err := checkArchitectureDiagrams(repo, changed); err == nil || !strings.Contains(err.Error(), "missing a link") {
+			t.Fatalf("want a missing architecture link, got %v", err)
+		}
+	})
+	t.Run("missing linked document", func(t *testing.T) {
+		if err := checkArchitectureDiagrams(fstest.MapFS{}, claude); err == nil || !strings.Contains(err.Error(), "Architecture link to "+architectureDoc) {
+			t.Fatalf("want an unreachable architecture document, got %v", err)
+		}
+	})
+}

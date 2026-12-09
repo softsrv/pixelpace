@@ -177,6 +177,9 @@ func toolsRun(line string, tools map[string]bool) []string {
 			if tools[cmd] {
 				found[cmd] = true
 			}
+			if cmd == dockerTool {
+				psqlAfterDocker(st[i+1:], tools, found)
+			}
 			switch {
 			case shellRunners[cmd]:
 				for _, w := range st[i+1:] {
@@ -191,7 +194,9 @@ func toolsRun(line string, tools map[string]bool) []string {
 						found[w2] = true
 					}
 					if w2 == dockerTool {
-						// What follows runs inside the container, not on the host.
+						// What follows runs inside the container, not on the
+						// host: only psql stays refused there.
+						psqlAfterDocker(st[i+1:], tools, found)
 						break
 					}
 				}
@@ -207,103 +212,176 @@ func toolsRun(line string, tools map[string]bool) []string {
 	return out
 }
 
-// ---- the scan of a closure ----
+// runsBareMake reports whether a shell line runs `make` itself at command
+// position: first in a statement (after `;`, `&&`, `||`, `|`, `(`, `{`,
+// `then`, `do`, `else` or a VAR=value prefix), inside a $(...) or backtick
+// substitution, or as the command a wrapper (env, exec, nohup, ...) runs. A
+// word `make` anywhere else (an echo hint such as "run 'make sqlc-install'")
+// is text. $(MAKE) expands to Make's absolute path, so it never matches.
+func runsBareMake(line string) bool {
+	var scan func(line string, depth int) bool
+	scan = func(line string, depth int) bool {
+		if depth > 4 {
+			return false
+		}
+		for _, sub := range subshells(line) {
+			if scan(sub, depth+1) {
+				return true
+			}
+		}
+		for _, st := range shellTokens(line) {
+			i := 0
+			for i < len(st) && (leadWords[st[i]] || assignWordRe.MatchString(st[i])) {
+				i++
+			}
+			if i >= len(st) {
+				continue
+			}
+			cmd := unquote(st[i])
+			if cmd == "make" {
+				return true
+			}
+			if wrappers[cmd] && !lookups[cmd] {
+				for _, w := range st[i+1:] {
+					if unquote(w) == "make" {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	return scan(line, 0)
+}
+
+// lookups are wrappers that only look a command up; they do not run it.
+var lookups = set("command", "which", "type")
+
+// isCommentLine reports a shell comment line.
+func isCommentLine(l string) bool { return strings.HasPrefix(strings.TrimSpace(l), "#") }
+
+// codeLines returns the lines of a script that are not comments, with their
+// 1-based numbers.
+func codeLines(src string) (lines []string, numbers []int) {
+	for i, l := range strings.Split(src, "\n") {
+		if !isCommentLine(l) {
+			lines = append(lines, l)
+			numbers = append(numbers, i+1)
+		}
+	}
+	return lines, numbers
+}
+
+// matchClose returns the index of the bracket closing the one at s[open].
+func matchClose(s string, open int) int {
+	o, c := s[open], byte(')')
+	if o == '{' {
+		c = '}'
+	}
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case o:
+			depth++
+		case c:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// psqlAfterDocker marks psql found when it is any word of a docker command:
+// psql is never exempt, not even inside a container a marked block starts.
+func psqlAfterDocker(words []string, tools, found map[string]bool) {
+	if !tools["psql"] {
+		return
+	}
+	for _, w := range words {
+		if path.Base(unquote(w)) == "psql" {
+			found["psql"] = true
+		}
+	}
+}
+
+// ---- the scan of what CI reaches ----
 
 const dockerTool = "docker"
+
+// denyWrapper is the one file exempt from the docker and psql scan, by its
+// exact repo-relative path: it names those tools only to put stand-ins for
+// them first on PATH (its DENIED_TOOLS array is data). A file of the same
+// content or the same name anywhere else is scanned like any other.
+const denyWrapper = "scripts/without-docker.sh"
 
 var (
 	hostPgTools = set("psql", "pg_isready")
 	allTools    = set("psql", "pg_isready", dockerTool)
 )
 
-// scanTools reports, over everything the closure reaches:
-//   - psql or pg_isready run anywhere, a marked Docker-mode block included;
-//   - docker run in a Makefile recipe, or in a script with no markers, or in
-//     a marked script outside its blocks;
-//   - a malformed marker, a marker in a script not in cfg.dockerScripts, and
-//     a marked script whose declared no-Docker provider is missing or not
-//     reached from it.
+// scanTools reports, over the dry-run text of every make step and every
+// `*.sh` file in the tree (shellFiles):
+//   - psql or pg_isready run anywhere, a marked Docker-mode block included
+//     (pg_isready passes only as the command a `docker exec` inside a block
+//     runs, which is in the container, not on the host);
+//   - docker run anywhere in Make's dry-run text, or in a script outside its
+//     marked Docker-mode blocks;
+//   - a malformed marker;
+//   - a bare `make` at command position in a script (the dry-run text is
+//     checked for it by dryRun), a recursion no dry-run follows.
 //
-// A script in cfg.denyScripts names the tools only to refuse them, and is not
-// scanned.
-func scanTools(fsys fs.FS, mk *makefile, r reach, cfg config) []string {
+// Only denyWrapper is exempt from the tool scan.
+func scanTools(fsys fs.FS, j *job, texts map[int]string) []string {
 	var out []string
-	for _, name := range r.targets {
-		for _, line := range mk.targets[name].recipe {
-			text := expandMake(line, mk.vars).text
-			for _, t := range toolsRun(text, allTools) {
-				out = append(out, fmt.Sprintf("Makefile target %q runs %s (%s): CI's make steps must not need it in the runner", name, t, strings.TrimSpace(line)))
+	idx := make([]int, 0, len(texts))
+	for i := range texts {
+		idx = append(idx, i)
+	}
+	sort.Ints(idx)
+	for _, i := range idx {
+		for _, line := range strings.Split(texts[i], "\n") {
+			for _, t := range toolsRun(line, allTools) {
+				out = append(out, fmt.Sprintf("%s: Make's dry-run runs %s (%s): CI's make steps must not need it in the runner", stepName(j.steps[i-1]), t, strings.TrimSpace(line)))
 			}
 		}
 	}
-	for _, p := range r.scriptPaths() {
-		if cfg.denyScripts[p] {
+	files, err := shellFiles(fsys)
+	if err != nil {
+		out = append(out, "cannot walk the tree for shell scripts: "+err.Error())
+	}
+	for _, p := range files {
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			out = append(out, fmt.Sprintf("%s: cannot read: %v", p, err))
 			continue
 		}
-		src := r.scripts[p]
+		src := string(b)
 		blocks, problems := parseDockerBlocks(src)
 		for _, pr := range problems {
 			out = append(out, p+": "+pr)
 		}
-		if provider, ok := cfg.dockerScripts[p]; ok {
-			out = append(out, checkProvider(fsys, p, provider, r)...)
-		} else if len(blocks) > 0 {
-			out = append(out, fmt.Sprintf("%s: has docker-mode blocks but is not in the table of scripts with a declared no-Docker provider", p))
-			blocks = nil
-		}
 		lines, numbers := codeLines(src)
-		for i, l := range lines {
+		for k, l := range lines {
+			if runsBareMake(l) {
+				out = append(out, fmt.Sprintf("%s:%d runs a bare `make`, a recursion the guard's dry-run does not follow", p, numbers[k]))
+			}
+			if p == denyWrapper {
+				continue
+			}
 			tools := allTools
-			if inBlocks(blocks, numbers[i]) {
+			if inBlocks(blocks, numbers[k]) {
 				tools = hostPgTools
 			}
 			for _, t := range toolsRun(l, tools) {
 				where := "outside a marked docker-mode block"
 				if hostPgTools[t] {
-					where = "anywhere in a script CI reaches"
+					where = "(never allowed, in a docker-mode block or not)"
 				}
-				out = append(out, fmt.Sprintf("%s:%d runs %s %s", p, numbers[i], t, where))
+				out = append(out, fmt.Sprintf("%s:%d runs %s %s", p, numbers[k], t, where))
 			}
 		}
 	}
 	return out
-}
-
-// checkProvider: a script with a docker-mode block must have its no-Docker
-// provider on disk and reached from the script itself (it, or a script it
-// names), so the block is never the only way. A provider some other CI root
-// reaches does not count: run alone, the script would have no services.
-func checkProvider(fsys fs.FS, script, provider string, r reach) []string {
-	if _, err := fs.Stat(fsys, provider); err != nil {
-		return []string{fmt.Sprintf("%s: its declared no-Docker provider %s does not exist", script, provider)}
-	}
-	if !scriptsReachedFrom(fsys, script, r)[provider] {
-		return []string{fmt.Sprintf("%s: its declared no-Docker provider %s is not reached from it", script, provider)}
-	}
-	return nil
-}
-
-// scriptsReachedFrom is the set of scripts `start` names, directly or through
-// the scripts it names, within the closure r already read (start included).
-func scriptsReachedFrom(fsys fs.FS, start string, r reach) map[string]bool {
-	seen := map[string]bool{}
-	queue := []string{start}
-	for len(queue) > 0 {
-		p := queue[0]
-		queue = queue[1:]
-		src, ok := r.scripts[p]
-		if seen[p] || !ok {
-			continue
-		}
-		seen[p] = true
-		code, _ := codeLines(src)
-		for _, l := range code {
-			for _, ref := range scriptRefRe.FindAllString(l, -1) {
-				if q, ok := resolveScript(fsys, p, ref); ok {
-					queue = append(queue, q)
-				}
-			}
-		}
-	}
-	return seen
 }

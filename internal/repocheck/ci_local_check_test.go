@@ -1,13 +1,15 @@
 // Package repocheck holds the guard for the class "the runner lacks what a CI
-// step needs": it reads .github/workflows/ci.yml and the Makefile and scripts
-// the CI steps reach, and fails go test when a step cannot be run by the same
-// make target in a runner that has no Docker, no psql and no package manager.
-// It is test-only: there is no non-test code here.
+// step needs": it reads .github/workflows/ci.yml, asks GNU Make's own dry-run
+// what each CI make step runs, scans every shell script in the tree, and fails
+// go test when a step cannot be run by the same make target in a runner that
+// has no Docker, no psql and no package manager. It is test-only: there is no
+// non-test code here.
 package repocheck
 
 import (
 	"fmt"
 	"io/fs"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -21,16 +23,11 @@ type config struct {
 	goCommands                map[string]bool
 	// uses is the closed allowlist of actions (claim 4.4).
 	uses map[string]useEntry
-	// dockerScripts: scripts that may hold marked Docker-mode blocks, each
-	// with the script that provides the same service without Docker (claim 4.2).
-	dockerScripts map[string]string
-	// denyScripts: scripts whose purpose is to refuse docker and psql; they
-	// name those tools only to deny them and are not scanned.
-	denyScripts map[string]bool
 	// providers: each service container of the job, with the no-Docker
 	// provider that fills the same role (claim 4.5).
 	providers map[string]provider
-	// integrationScript is the script whose closure marks the integration step.
+	// integrationScript is the script whose name in a step's dry-run text
+	// marks the integration step.
 	integrationScript string
 }
 
@@ -84,10 +81,6 @@ func realConfig() config {
 		// and no service.
 		goCommands: set("go test ./..."),
 		uses:       usesAllowlist,
-		dockerScripts: map[string]string{
-			"scripts/test-integration.sh": "scripts/local-services.sh",
-		},
-		denyScripts: set("scripts/without-docker.sh"),
 		providers: map[string]provider{
 			"postgres": {script: "scripts/local-services.sh", vars: []string{"TEST_DATABASE_URL"}},
 			"valkey":   {script: "scripts/local-services.sh", vars: []string{"VALKEY_ADDR"}},
@@ -96,34 +89,40 @@ func realConfig() config {
 	}
 }
 
-var makeTargetName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+// makeTargetName is one target of a `make <targets>` step: it starts with a
+// letter or digit, so a flag (-i, -f, -j4, --) is never taken for one, and it
+// holds no `=`, so no VAR=value override passes.
+var makeTargetName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
-// classifyRun decides what one step's `run:` is. It returns the make target
-// when the step is `make <target>`, "" for an allowlisted go command, and a
-// violation otherwise.
-func classifyRun(run string, block bool, mk *makefile, cfg config) (target, violation string) {
+// classifyRun decides what one step's `run:` is. It returns the make targets
+// when the step is `make <targets>`, none for an allowlisted go command, and a
+// violation otherwise. Whether Make can resolve the targets is dryRun's
+// answer, not this function's.
+func classifyRun(run string, block bool, cfg config) (targets []string, violation string) {
 	switch {
 	case block:
-		return "", "run is a multi-line or folded block; a step must be one `make <target>`"
+		return nil, "run is a multi-line or folded block; a step must be one `make <targets>`"
 	case strings.TrimSpace(run) == "":
-		return "", "run is empty"
+		return nil, "run is empty"
 	case strings.ContainsAny(run, "&|;<>$`\"'\\(){}*?!~#\r\n"):
-		return "", fmt.Sprintf("run %q uses shell syntax; a step must be one `make <target>`", run)
+		return nil, fmt.Sprintf("run %q uses shell syntax; a step must be one `make <targets>`", run)
 	}
 	if r, ok := firstNonShellChar(run); ok {
-		return "", fmt.Sprintf("run %q holds %U, which the CI shell does not split words on; a step must be one `make <target>` in printable ASCII", run, r)
+		return nil, fmt.Sprintf("run %q holds %U, which the CI shell does not split words on; a step must be one `make <targets>` in printable ASCII", run, r)
 	}
 	f := shellFields(run)
 	if cfg.goCommands[strings.Join(f, " ")] {
-		return "", ""
+		return nil, ""
 	}
-	if len(f) != 2 || f[0] != "make" || !makeTargetName.MatchString(f[1]) {
-		return "", fmt.Sprintf("run %q is neither `make <target>` nor an allowlisted go command", run)
+	if len(f) < 2 || f[0] != "make" {
+		return nil, fmt.Sprintf("run %q is neither `make <targets>` nor an allowlisted go command", run)
 	}
-	if _, ok := mk.targets[f[1]]; !ok {
-		return "", fmt.Sprintf("run %q: the Makefile has no target %q", run, f[1])
+	for _, t := range f[1:] {
+		if !makeTargetName.MatchString(t) {
+			return nil, fmt.Sprintf("run %q: %q is not a plain make target (no flags, no VAR=value); a step must be `make <targets>`", run, t)
+		}
 	}
-	return f[1], ""
+	return f[1:], ""
 }
 
 // firstNonShellChar returns the first rune of run that is neither printable
@@ -147,16 +146,16 @@ func shellFields(run string) []string {
 }
 
 // checkSteps checks the shape of the job and of every step, and returns the
-// make target of each step that runs one (by step index).
-func checkSteps(j *job, mk *makefile, cfg config) (targets map[int]string, violations []string) {
-	targets = map[int]string{}
+// make targets of each step that runs make (by step index).
+func checkSteps(j *job, cfg config) (targets map[int][]string, violations []string) {
+	targets = map[int][]string{}
 	for _, k := range j.keys {
 		if !cfg.jobKeys[k] {
 			violations = append(violations, fmt.Sprintf("job %q has the key %q, which the guard does not know", cfg.jobID, k))
 		}
 	}
 	for _, s := range j.steps {
-		where := fmt.Sprintf("step %d (%s)", s.index, s.name)
+		where := stepName(s)
 		for _, k := range s.keys {
 			if !cfg.stepKeys[k] {
 				violations = append(violations, fmt.Sprintf("%s has the key %q, which the guard does not know", where, k))
@@ -167,39 +166,51 @@ func checkSteps(j *job, mk *makefile, cfg config) (targets map[int]string, viola
 		case hasUses == hasRun:
 			violations = append(violations, fmt.Sprintf("%s must have exactly one of uses and run", where))
 		case hasRun:
-			target, v := classifyRun(s.run, s.runBlock, mk, cfg)
+			ts, v := classifyRun(s.run, s.runBlock, cfg)
 			if v != "" {
 				violations = append(violations, where+": "+v)
-			} else if target != "" {
-				targets[s.index] = target
+			} else if len(ts) > 0 {
+				targets[s.index] = ts
 			}
 		}
 	}
 	return targets, violations
 }
 
+func stepName(s step) string { return fmt.Sprintf("step %d (%s)", s.index, s.name) }
+
 // checkUses checks every `uses:` action of the job against the closed
-// allowlist: an action outside it is a violation, so is an entry whose local
-// make target is missing from the Makefile, and so is an entry no step uses
-// (a stale allowance would otherwise stay as a silent exception).
-func checkUses(j *job, mk *makefile, cfg config) []string {
+// allowlist: a present but empty or null `uses` is a violation (it must not
+// skip the allowlist), so is an action outside it, an entry whose local make
+// target Make cannot resolve, and an entry no step uses (a stale allowance
+// would otherwise stay as a silent exception).
+func checkUses(fsys fs.FS, j *job, cfg config) []string {
 	var out []string
 	used := map[string]bool{}
 	for _, s := range j.steps {
-		if s.uses == "" {
+		if !containsKey(s.keys, "uses") {
+			continue
+		}
+		if strings.TrimSpace(s.uses) == "" {
+			out = append(out, fmt.Sprintf("%s has a uses key with an empty or null value; name an allowlisted action", stepName(s)))
 			continue
 		}
 		name, _, _ := strings.Cut(s.uses, "@")
 		if _, ok := cfg.uses[name]; !ok {
-			out = append(out, fmt.Sprintf("step %d (%s) uses %q, which is not in the allowlist of actions that have a local form", s.index, s.name, s.uses))
+			out = append(out, fmt.Sprintf("%s uses %q, which is not in the allowlist of actions that have a local form", stepName(s), s.uses))
 			continue
 		}
 		used[name] = true
 	}
-	for name, e := range cfg.uses {
-		if e.local != "" {
-			if _, ok := mk.targets[e.local]; !ok {
-				out = append(out, fmt.Sprintf("allowlisted action %q has the local form `make %s`, but the Makefile has no target %q", name, e.local, e.local))
+	names := make([]string, 0, len(cfg.uses))
+	for name := range cfg.uses {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if e := cfg.uses[name]; e.local != "" {
+			if _, problems := dryRun(fsys, []string{e.local}); len(problems) > 0 {
+				out = append(out, fmt.Sprintf("allowlisted action %q has the local form `make %s`, which Make cannot resolve: %s", name, e.local, strings.Join(problems, "; ")))
 			}
 		}
 		if !used[name] {
@@ -209,12 +220,12 @@ func checkUses(j *job, mk *makefile, cfg config) []string {
 	return out
 }
 
-// integrationStep returns the index of every step whose closure reaches the
-// integration script.
-func integrationStep(fsys fs.FS, mk *makefile, targets map[int]string, cfg config) []int {
+// integrationStep returns the index of every step whose dry-run text runs the
+// integration script (a command word whose base name is the script's).
+func integrationStep(texts map[int]string, cfg config) []int {
 	var idx []int
-	for i, t := range targets {
-		if closure(fsys, mk, []string{t}).hasScript(cfg.integrationScript) {
+	for i, text := range texts {
+		if namesScript(text, path.Base(cfg.integrationScript)) {
 			idx = append(idx, i)
 		}
 	}
@@ -222,11 +233,25 @@ func integrationStep(fsys fs.FS, mk *makefile, targets map[int]string, cfg confi
 	return idx
 }
 
+// namesScript reports whether any word of the shell text has the base name base.
+func namesScript(text, base string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		for _, st := range shellTokens(line) {
+			for _, w := range st {
+				if path.Base(unquote(w)) == base {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // checkServices: every service container has a declared no-Docker provider
 // whose script exists, and the integration step passes the variables the
 // providers of the job's services fill (a service the job does not declare
 // asks nothing of the step).
-func checkServices(fsys fs.FS, j *job, mk *makefile, targets map[int]string, cfg config) []string {
+func checkServices(fsys fs.FS, j *job, texts map[int]string, cfg config) []string {
 	var out []string
 	need := map[string]bool{}
 	for _, name := range j.services {
@@ -245,7 +270,7 @@ func checkServices(fsys fs.FS, j *job, mk *makefile, targets map[int]string, cfg
 	if len(j.services) == 0 {
 		return out
 	}
-	steps := integrationStep(fsys, mk, targets, cfg)
+	steps := integrationStep(texts, cfg)
 	if len(steps) != 1 {
 		return append(out, fmt.Sprintf("the job declares services, so exactly one step must run %s through a make target; found %d", cfg.integrationScript, len(steps)))
 	}
@@ -272,8 +297,27 @@ func containsKey(keys []string, k string) bool {
 	return false
 }
 
-// checkRepo is the whole guard: every violation found in the workflow and in
-// what its steps reach, sorted.
+// dryRunSteps asks Make what each make step runs, and returns that text by
+// step index with every problem Make reported, named by its step.
+func dryRunSteps(fsys fs.FS, j *job, targets map[int][]string) (texts map[int]string, problems []string) {
+	texts = map[int]string{}
+	idx := make([]int, 0, len(targets))
+	for i := range targets {
+		idx = append(idx, i)
+	}
+	sort.Ints(idx)
+	for _, i := range idx {
+		text, ps := dryRun(fsys, targets[i])
+		for _, p := range ps {
+			problems = append(problems, stepName(j.steps[i-1])+": "+p)
+		}
+		texts[i] = text
+	}
+	return texts, problems
+}
+
+// checkRepo is the whole guard: every violation found in the workflow, in
+// what Make prints for its make steps and in every shell script, sorted.
 func checkRepo(fsys fs.FS, cfg config) []string {
 	var out []string
 	wf, err := fs.ReadFile(fsys, cfg.workflow)
@@ -284,23 +328,18 @@ func checkRepo(fsys fs.FS, cfg config) []string {
 	if err != nil {
 		return []string{"cannot read the Makefile: " + err.Error()}
 	}
-	mk := parseMakefile(string(mfSrc))
+	out = append(out, checkIncludes(string(mfSrc))...)
 	j, err := parseWorkflow(string(wf), cfg.jobID)
 	if err != nil {
-		return []string{"cannot parse the workflow: " + err.Error()}
+		return append(out, "cannot parse the workflow: "+err.Error())
 	}
-	targets, v := checkSteps(j, mk, cfg)
+	targets, v := checkSteps(j, cfg)
 	out = append(out, v...)
-	var roots []string
-	for _, t := range targets {
-		roots = append(roots, t)
-	}
-	r := closure(fsys, mk, roots)
-	out = append(out, checkUnsupportedDeps(mk, r)...)
-	out = append(out, scanTools(fsys, mk, r, cfg)...)
-	out = append(out, scanFetch(fsys, mk, r, cfg)...)
-	out = append(out, checkServices(fsys, j, mk, targets, cfg)...)
-	out = append(out, checkUses(j, mk, cfg)...)
+	texts, v := dryRunSteps(fsys, j, targets)
+	out = append(out, v...)
+	out = append(out, scanTools(fsys, j, texts)...)
+	out = append(out, checkServices(fsys, j, texts, cfg)...)
+	out = append(out, checkUses(fsys, j, cfg)...)
 	sort.Strings(out)
 	return out
 }

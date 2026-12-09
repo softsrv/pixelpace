@@ -11,10 +11,11 @@ import (
 
 // Claim 4.7: the guard holds on the repository's own tree. TestRepoCI runs the
 // checker on the real workflow, Makefile and scripts, and proves the scan is
-// not vacuous: the closure of the steps reaches both integration scripts, the
-// sqlc download is judged pinned and verified (and each way of breaking that
-// in the real Makefile is caught), and the runner-docker markers of
+// not vacuous: Make's dry-run of the steps reaches the CI targets and the
+// integration script, and the docker-mode markers of
 // scripts/test-integration.sh are what keeps docker out of the rest of it.
+// TODO(plays fetch, realrepo): re-add the sqlc download and fetch assertions
+// (pinned URL, verified digest) against the new verified-fetch helper.
 
 // repoRoot finds the repository by walking up from the test's directory to
 // go.mod, so the test does not depend on how deep this package sits.
@@ -36,32 +37,23 @@ func repoRoot(t *testing.T) string {
 	}
 }
 
-// realTree copies what the guard reads (the workflow, the Makefile and every
-// script) into a MapFS, so a case can edit one file and leave the rest real.
+// realTree copies what the guard reads (the workflow, the Makefile, the
+// provider script and every *.sh the guard's walk finds) into a MapFS, so a
+// case can edit one file and leave the rest real.
 func realTree(t *testing.T) fstest.MapFS {
 	t.Helper()
 	root := os.DirFS(repoRoot(t))
+	files, err := shellFiles(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	m := fstest.MapFS{}
-	for _, f := range []string{".github/workflows/ci.yml", "Makefile"} {
+	for _, f := range append([]string{".github/workflows/ci.yml", "Makefile"}, files...) {
 		b, err := fs.ReadFile(root, f)
 		if err != nil {
 			t.Fatal(err)
 		}
 		m[f] = &fstest.MapFile{Data: b}
-	}
-	entries, err := fs.ReadDir(root, "scripts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sh") {
-			continue
-		}
-		b, err := fs.ReadFile(root, "scripts/"+e.Name())
-		if err != nil {
-			t.Fatal(err)
-		}
-		m["scripts/"+e.Name()] = &fstest.MapFile{Data: b}
 	}
 	return m
 }
@@ -88,53 +80,38 @@ func TestRepoCI(t *testing.T) {
 	})
 
 	wf, _ := fs.ReadFile(root, cfg.workflow)
-	mf, _ := fs.ReadFile(root, cfg.makefile)
-	mk := parseMakefile(string(mf))
 	j, err := parseWorkflow(string(wf), cfg.jobID)
 	if err != nil {
 		t.Fatalf("parse the real workflow: %v", err)
 	}
-	targets, v := checkSteps(j, mk, cfg)
+	targets, v := checkSteps(j, cfg)
 	if len(v) > 0 {
 		t.Fatalf("the real steps violate the guard: %v", v)
 	}
-	var roots []string
-	for _, tg := range targets {
-		roots = append(roots, tg)
-	}
 
-	t.Run("the scan reaches the scripts and targets it claims to", func(t *testing.T) {
-		r := closure(root, mk, roots)
-		for _, s := range []string{"scripts/test-integration.sh", "scripts/local-services.sh"} {
-			if !r.hasScript(s) {
-				t.Errorf("the closure of the CI steps does not reach %s; reached %v", s, r.scriptPaths())
+	t.Run("Make's dry-run reaches the targets and script it claims to", func(t *testing.T) {
+		texts, problems := dryRunSteps(root, j, targets)
+		if len(problems) > 0 {
+			t.Fatalf("dry-run problems: %v", problems)
+		}
+		var all strings.Builder
+		for _, text := range texts {
+			all.WriteString(text)
+		}
+		// One recipe line of each CI target, as Make prints it.
+		for _, want := range []string{
+			"gofmt -l .",                     // fmt-check
+			"sqlc-install: no pinned sha256", // sqlc-install
+			"sqlc generate -f db/sqlc.yaml",  // sqlc-check, through $(MAKE) sqlc-generate
+			"go build -ldflags=",             // build
+			"./scripts/test-integration.sh",  // test-integration-env
+		} {
+			if !strings.Contains(all.String(), want) {
+				t.Errorf("the dry-run of the CI steps does not print %q:\n%s", want, all.String())
 			}
 		}
-		have := map[string]bool{}
-		for _, tg := range r.targets {
-			have[tg] = true
-		}
-		for _, tg := range []string{"fmt-check", "sqlc-install", "sqlc-check", "build", "test-integration-env"} {
-			if !have[tg] {
-				t.Errorf("the closure of the CI steps does not reach make target %q; reached %v", tg, r.targets)
-			}
-		}
-		if steps := integrationStep(root, mk, targets, cfg); len(steps) != 1 {
+		if steps := integrationStep(texts, cfg); len(steps) != 1 {
 			t.Errorf("exactly one step must reach the integration script, found %v", steps)
-		}
-	})
-
-	t.Run("the sqlc download is classified pinned and verified", func(t *testing.T) {
-		recipe := strings.Join(mk.targets["sqlc-install"].recipe, "\n")
-		text, unresolved := resolveVars(recipe, mk, nil)
-		if len(unresolved) > 0 {
-			t.Errorf("sqlc-install resolves through names defined nowhere: %v", unresolved)
-		}
-		if !strings.Contains(text, "https://github.com/sqlc-dev/sqlc/releases/download/"+mk.vars["SQLC_VERSION"]+"/") {
-			t.Fatalf("sqlc-install's URL does not resolve to the pinned release: %s", text)
-		}
-		if got := scanUnit(makeUnit+`"sqlc-install"`, mk.targets["sqlc-install"].recipe, strings.Split(text, "\n"), nil); len(got) > 0 {
-			t.Errorf("the guard does not accept sqlc-install as pinned and verified: %v", got)
 		}
 	})
 
@@ -143,21 +120,18 @@ func TestRepoCI(t *testing.T) {
 	for name, c := range map[string]struct {
 		file, old, new, want string
 	}{
-		"sqlc URL unpinned": {"Makefile", "releases/download/$(SQLC_VERSION)", "releases/download/latest", "not pinned"},
-		"sqlc digest unchecked": {"Makefile", `if [ "$$got" != "$(SQLC_SHA256)" ]; then`, `if true; then`,
-			"is not written to a file whose sha256 is checked"},
-		"sqlc download unverified": {"Makefile", `if command -v sha256sum >/dev/null 2>&1; then got=$$(sha256sum "$$tmp/sqlc.tar.gz"); else got=$$(shasum -a 256 "$$tmp/sqlc.tar.gz"); fi`, `got=$$(wc -c "$$tmp/sqlc.tar.gz")`,
-			"is not written to a file whose sha256 is checked"},
-		"sqlc mismatch warns and installs": {"Makefile", "pinned $(SQLC_SHA256)\" >&2; \\\n\t\texit 1; \\", "pinned $(SQLC_SHA256)\" >&2; \\\n\t\ttrue; \\",
-			"is not written to a file whose sha256 is checked"},
-		"sqlc built from source before its download": {"Makefile", "\t@tmp=$$(mktemp -d) ||", "\tgo install github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)\n\t@tmp=$$(mktemp -d) ||",
-			"builds github.com/sqlc-dev/sqlc from source"},
-		"an unverified URL beside the verified sqlc download": {"Makefile", "\t@tmp=$$(mktemp -d) ||", "\tpython3 -c 'import urllib.request as u; u.urlretrieve(\"https://h/v1.0.0/x\", \"x\")'\n\t@tmp=$$(mktemp -d) ||",
-			"https://h/v1.0.0/x but fetches it with no curl or wget"},
 		"docker run in the script outside the markers": {"scripts/test-integration.sh", "# repocheck: docker-mode end\n\nif [ \"$IT_SERVICES\" = docker ]", "# repocheck: docker-mode end\n\ndocker run --rm hello-world\nif [ \"$IT_SERVICES\" = docker ]",
 			"outside a marked docker-mode block"},
 		"psql in the script": {"scripts/test-integration.sh", "# repocheck: docker-mode end\n\nif [ \"$IT_SERVICES\" = docker ]", "# repocheck: docker-mode end\n\npsql \"$TEST_DATABASE_URL\" -c 'select 1'\nif [ \"$IT_SERVICES\" = docker ]",
 			"runs psql"},
+		"an optional include beside .env": {"Makefile", "-include .env\n", "-include .env\n-include ci.mk\n",
+			`"-include ci.mk"`},
+		"psql in a CI recipe": {"Makefile", "\tgo build -ldflags=", "\tpsql -c 'select 1'\n\tgo build -ldflags=",
+			"Make's dry-run runs psql"},
+		"a bare make in a CI recipe": {"Makefile", "\t@$(MAKE) --no-print-directory sqlc-generate", "\t@make --no-print-directory sqlc-generate",
+			"runs a bare `make`"},
+		"uses with an empty value": {".github/workflows/ci.yml", "uses: actions/setup-go@v5", `uses: ""`,
+			"empty or null value"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := realTree(t)

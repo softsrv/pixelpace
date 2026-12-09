@@ -65,7 +65,7 @@ func stepsViolations(t *testing.T, steps string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, vs := checkSteps(j, parseMakefile(fixtureMakefile), fixtureConfig())
+	_, vs := checkSteps(j, fixtureConfig())
 	return vs
 }
 
@@ -73,6 +73,8 @@ func stepsViolations(t *testing.T, steps string) []string {
 func TestCheckStepsRefusesAnythingButOneMakeTarget(t *testing.T) {
 	wantClean(t, stepsViolations(t, `      - uses: actions/checkout@v4
       - run: make build
+      - run: make build lint
+      - run: make 2fa v1.2_x
       - run: go test ./...
 `))
 	for _, tc := range []struct{ name, step, want string }{
@@ -86,16 +88,22 @@ func TestCheckStepsRefusesAnythingButOneMakeTarget(t *testing.T) {
 		{"double quote", "      - run: make \"build\"\n", "shell syntax"},
 		{"single quote", "      - run: make 'build'\n", "shell syntax"},
 		{"env prefix", "      - run: FOO=1 make build\n", "neither"},
-		{"extra argument", "      - run: make build lint\n", "neither"},
-		{"make variable", "      - run: make build X=1\n", "neither"},
+		{"make variable", "      - run: make build X=1\n", `"X=1" is not a plain make target`},
+		{"make variable first", "      - run: make X=1 build\n", `"X=1" is not a plain make target`},
+		{"make -i", "      - run: make -i build\n", `"-i" is not a plain make target`},
+		{"make -f", "      - run: make -f other.mk build\n", `"-f" is not a plain make target`},
+		{"make -j", "      - run: make -j4 build\n", `"-j4" is not a plain make target`},
+		{"make --", "      - run: make -- build\n", `"--" is not a plain make target`},
+		{"bare make", "      - run: make\n", "neither"},
 		{"literal block", "      - run: |\n          make build\n", "multi-line"},
 		{"folded block", "      - run: >\n          make build\n", "multi-line"},
 		{"multi-line literal", "      - run: |\n          echo hi\n          make build\n", "multi-line"},
-		{"missing target", "      - run: make nosuchtarget\n", `no target "nosuchtarget"`},
 		{"inline shell", "      - run: gofmt -l .\n", "neither"},
 		{"other go command", "      - run: go run ./cmd/app\n", "neither"},
 		{"go test with flags", "      - run: go test -tags integration ./...\n", "neither"},
 		{"empty run", "      - run:\n", "run is empty"},
+		{"quoted empty run", "      - run: \"\"\n", "run is empty"},
+		{"null run", "      - run: ~\n", "run is empty"},
 		{"unknown step key", "      - run: make build\n        shell: bash\n", `key "shell"`},
 		{"uses and run", "      - uses: actions/checkout@v4\n        run: make build\n", "exactly one"},
 		{"neither uses nor run", "      - name: nothing\n", "exactly one"},
@@ -113,7 +121,7 @@ func TestCheckStepsRefusesAnUnknownJobKey(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, vs := checkSteps(j, parseMakefile(fixtureMakefile), fixtureConfig())
+		_, vs := checkSteps(j, fixtureConfig())
 		wantViolation(t, vs, "which the guard does not know")
 	}
 }
@@ -173,7 +181,7 @@ func usesViolations(t *testing.T, steps string, cfg config) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return checkUses(j, parseMakefile(fixtureMakefile), cfg)
+	return checkUses(fixtureFS("", fixtureMakefile, nil), j, cfg)
 }
 
 const allUsesSteps = `      - uses: actions/checkout@v4
@@ -202,7 +210,24 @@ func TestCheckUsesReportsAnUnusedAllowlistEntry(t *testing.T) {
 func TestCheckUsesNeedsTheLocalFormInTheMakefile(t *testing.T) {
 	cfg := fixtureConfig()
 	cfg.uses = map[string]useEntry{"actions/checkout": {local: "nosuchtarget"}}
-	wantViolation(t, usesViolations(t, "      - uses: actions/checkout@v4\n", cfg), `no target "nosuchtarget"`)
+	wantViolation(t, usesViolations(t, "      - uses: actions/checkout@v4\n", cfg), "`make nosuchtarget`, which Make cannot resolve")
+}
+
+// Claim 4.4: a uses key that is present with an empty or null value fails;
+// it never skips the allowlist.
+func TestCheckUsesRefusesAnEmptyOrNullAction(t *testing.T) {
+	for name, value := range map[string]string{
+		"double quoted": ` ""`,
+		"single quoted": ` ''`,
+		"tilde":         ` ~`,
+		"null":          ` null`,
+		"bare":          ``,
+	} {
+		t.Run(name, func(t *testing.T) {
+			vs := usesViolations(t, allUsesSteps+"      - uses:"+value+"\n", fixtureConfig())
+			wantViolation(t, vs, "step 4 () has a uses key with an empty or null value")
+		})
+	}
 }
 
 func TestTheLintActionExclusionIsReasoned(t *testing.T) {
@@ -217,16 +242,60 @@ func TestTheLintActionExclusionIsReasoned(t *testing.T) {
 	}
 }
 
-// toolFixture is a repo whose one CI step runs `make it`; recipe is the body of
-// target it, and files are extra repository files.
-func toolFixture(recipe string, files map[string]string) []string {
-	wf := fixtureHeader + "    steps:\n      - run: make it\n"
-	mk := ".PHONY: it\nit:\n\t" + recipe + "\n"
+// fixtureRepo is a repo whose one CI step runs `make <goal>`, with the given
+// Makefile and extra files, checked by the whole guard.
+func fixtureRepo(goal, makefile string, files map[string]string) []string {
+	wf := fixtureHeader + "    steps:\n      - run: make " + goal + "\n"
 	cfg := fixtureConfig()
 	cfg.uses = nil
-	cfg.dockerScripts = map[string]string{"scripts/it.sh": "scripts/provider.sh"}
-	cfg.denyScripts = set("scripts/deny.sh")
-	return checkRepo(fixtureFS(wf, mk, files), cfg)
+	return checkRepo(fixtureFS(wf, makefile, files), cfg)
+}
+
+// Claim 4.1: a target Make cannot resolve fails through Make's own error.
+func TestDryRunRefusesWhatMakeCannotResolve(t *testing.T) {
+	wantViolation(t, fixtureRepo("nosuchtarget", fixtureMakefile, nil), "No rule to make target 'nosuchtarget'")
+	wantViolation(t, fixtureRepo("build", "build:\n\t$(error broken)\n", nil), "broken")
+	// A $(shell ...) the sandbox cannot run writes to stderr, so it fails
+	// loudly rather than hiding what it would print.
+	wantViolation(t, fixtureRepo("it", "X := $(shell curl -s https://example.com)\nit:\n\techo $(X)\n", nil), "wrote to stderr")
+	// Another makefile is not in the sandbox: including it is Make's error
+	// (and a violation of the include rule).
+	vs := fixtureRepo("it", "include other.mk\nit:\n\t@:\n", map[string]string{"other.mk": "x:\n\tpsql\n"})
+	wantViolation(t, vs, "dry-run failed")
+	wantViolation(t, vs, `the only include allowed is "-include .env"`)
+	wantClean(t, fixtureRepo("build lint", fixtureMakefile, nil))
+}
+
+// Claim 4.2: what a CI target reaches is what Make prints for it.
+func TestDryRunTextIsWhatIsScanned(t *testing.T) {
+	for _, tc := range []struct{ name, goal, mk, want string }{
+		{"inline recipe", "it", "it: ; psql x\n", "runs psql"},
+		{"prerequisite through :=", "t", "DEPS := a\nt: $(DEPS)\n\t@:\na:\n\tpsql -c x\n", "runs psql"},
+		{"prerequisite through =", "t", "DEPS = a\nt: $(DEPS)\n\t@:\na:\n\tpsql -c x\n", "runs psql"},
+		{"snapshot of :=", "t", "V := psql\nW := $(V)\nV := echo\nt:\n\t$(W) -c x\n", "runs psql"},
+		{"docker in a recipe", "it", "it:\n\tdocker run x\n", "runs docker"},
+		{"$(MAKE) recursion is followed", "t", "t:\n\t$(MAKE) hidden\nhidden:\n\tpsql -c x\n", "runs psql"},
+		{"bare make recursion", "t", "t:\n\tmake hidden\nhidden:\n\tpsql -c x\n", "runs a bare `make`"},
+		{"bare make after &&", "t", "t:\n\ttrue && make hidden\nhidden:\n\t@:\n", "runs a bare `make`"},
+		{"pg_isready in a recipe", "it", "it:\n\tpg_isready -h x\n", "runs pg_isready"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { wantViolation(t, fixtureRepo(tc.goal, tc.mk, nil), tc.want) })
+	}
+	// A hint naming make in an echo is text, not recursion.
+	wantClean(t, fixtureRepo("it", "it:\n\t@echo \"run 'make sqlc-install'\" >&2\n", nil))
+}
+
+// Claim 4.2: the Makefile's includes are a closed set.
+func TestCheckIncludesAllowsOnlyTheEnvFile(t *testing.T) {
+	for _, line := range []string{"-include ci.mk", "include other.mk", "sinclude x.mk", "-include .env ci.mk", "$(eval include x)", "X := $(eval y)"} {
+		t.Run(line, func(t *testing.T) {
+			if vs := checkIncludes("a := 1\n" + line + "\nb:\n\t@:\n"); len(vs) == 0 {
+				t.Fatalf("%q: want a violation", line)
+			}
+		})
+	}
+	wantClean(t, checkIncludes("a := 1\n-include .env\nexport\nb:\n\t@echo include x\n"))
+	wantViolation(t, fixtureRepo("build", "-include ci.mk\n"+fixtureMakefile, nil), `"-include ci.mk"`)
 }
 
 const (
@@ -234,48 +303,49 @@ const (
 	itEnd   = "# repocheck: docker-mode end\n"
 )
 
-// Claim 4.2.
+// scriptsRepo runs the guard over a repo with a clean Makefile and the given
+// scripts: every *.sh in the tree is scanned, named by a recipe or not.
+func scriptsRepo(files map[string]string) []string {
+	return fixtureRepo("build", fixtureMakefile, files)
+}
+
+// Claim 4.2: psql never, docker only inside marked blocks, in any *.sh.
 func TestScanToolsRefusesPsqlAndDockerOutsideMarkedBlocks(t *testing.T) {
-	provider := map[string]string{"scripts/provider.sh": "start_local() { :; }\n"}
-	with := func(script string) map[string]string {
-		m := map[string]string{"scripts/it.sh": script, "scripts/provider.sh": provider["scripts/provider.sh"]}
-		return m
-	}
 	for _, tc := range []struct {
-		name, recipe string
-		files        map[string]string
-		want         string // "" = clean
+		name  string
+		files map[string]string
+		want  string // "" = clean
 	}{
-		{"clean script", "./scripts/it.sh", with("source scripts/provider.sh\ngo test ./...\n"), ""},
-		{"psql in a recipe", "psql -c x", nil, "runs psql"},
-		{"psql after env prefix", "PGPASSWORD=x psql -c x", nil, "runs psql"},
-		{"psql in a subshell", "echo $$(psql -c x)", nil, "runs psql"},
-		{"docker in a recipe", "docker run x", nil, "runs docker"},
-		{"docker behind a path", "/usr/bin/docker ps", nil, "runs docker"},
-		{"docker behind sudo", "sudo docker ps", nil, "runs docker"},
-		{"command -v docker", "command -v docker", nil, "runs docker"},
-		{"pg_isready in a recipe", "pg_isready -h x", nil, "runs pg_isready"},
-		{"psql in a script", "./scripts/it.sh", with("source scripts/provider.sh\npsql -c x\n"), "scripts/it.sh:2 runs psql"},
-		{"docker in a script outside blocks", "./scripts/it.sh", with("source scripts/provider.sh\ndocker info\n"), "scripts/it.sh:2 runs docker outside a marked docker-mode block"},
-		{"docker via run_bounded", "./scripts/it.sh", with("source scripts/provider.sh\nrun_bounded 15 x docker info\n"), "runs docker"},
-		{"docker in a subshell assignment", "./scripts/it.sh", with("source scripts/provider.sh\nout=\"$(docker ps)\"\n"), "runs docker"},
-		{"docker in a script no marker allows", "./scripts/other.sh", map[string]string{"scripts/other.sh": "docker ps\n"}, "scripts/other.sh:1 runs docker"},
-		{"docker inside a block", "./scripts/it.sh", with("source scripts/provider.sh\n" + itBegin + "docker info\n" + itEnd), ""},
-		{"psql inside a block", "./scripts/it.sh", with("source scripts/provider.sh\n" + itBegin + "psql -c x\n" + itEnd), "runs psql anywhere"},
-		{"pg_isready inside a block", "./scripts/it.sh", with("source scripts/provider.sh\n" + itBegin + "pg_isready\n" + itEnd), "runs pg_isready anywhere"},
-		{"docker after a block", "./scripts/it.sh", with("source scripts/provider.sh\n" + itBegin + itEnd + "docker info\n"), "runs docker outside"},
-		{"docker before a block", "./scripts/it.sh", with("source scripts/provider.sh\ndocker info\n" + itBegin + itEnd), "runs docker outside"},
-		{"unclosed block", "./scripts/it.sh", with("source scripts/provider.sh\n" + itBegin + "docker info\n"), "never closed"},
-		{"end with no begin", "./scripts/it.sh", with("source scripts/provider.sh\n" + itEnd), "end with no begin"},
-		{"nested block", "./scripts/it.sh", with("source scripts/provider.sh\n" + itBegin + itBegin + itEnd + itEnd), "nested"},
-		{"misspelled marker", "./scripts/it.sh", with("source scripts/provider.sh\n# repocheck: docker-mode start\ndocker info\n"), "is not a docker-mode marker"},
-		{"markers in an unlisted script", "./scripts/other.sh", map[string]string{"scripts/other.sh": itBegin + "docker ps\n" + itEnd}, "not in the table"},
-		{"provider missing on disk", "./scripts/it.sh", map[string]string{"scripts/it.sh": itBegin + itEnd}, "provider scripts/provider.sh does not exist"},
-		{"provider not reached", "./scripts/it.sh", map[string]string{"scripts/it.sh": "echo hi\n" + itBegin + itEnd, "scripts/provider.sh": "x\n"}, "is not reached from it"},
-		{"script reached through a script", "./scripts/it.sh", map[string]string{"scripts/it.sh": "source scripts/provider.sh\n./scripts/inner.sh\n", "scripts/provider.sh": "x\n", "scripts/inner.sh": "psql -c x\n"}, "scripts/inner.sh:1 runs psql"},
+		{"clean script", map[string]string{"scripts/it.sh": "go test ./...\n"}, ""},
+		{"psql in a script", map[string]string{"scripts/it.sh": "x=1\npsql -c x\n"}, "scripts/it.sh:2 runs psql"},
+		{"psql after env prefix", map[string]string{"scripts/it.sh": "PGPASSWORD=x psql -c x\n"}, "runs psql"},
+		{"psql in a subshell", map[string]string{"scripts/it.sh": "echo $(psql -c x)\n"}, "runs psql"},
+		{"docker behind a path", map[string]string{"scripts/it.sh": "/usr/bin/docker ps\n"}, "runs docker"},
+		{"docker behind sudo", map[string]string{"scripts/it.sh": "sudo docker ps\n"}, "runs docker"},
+		{"command -v docker", map[string]string{"scripts/it.sh": "command -v docker\n"}, "runs docker"},
+		{"docker outside blocks", map[string]string{"scripts/it.sh": "x=1\ndocker info\n"}, "scripts/it.sh:2 runs docker outside a marked docker-mode block"},
+		{"docker via run_bounded", map[string]string{"scripts/it.sh": "run_bounded 15 x docker info\n"}, "runs docker"},
+		{"docker in a subshell assignment", map[string]string{"scripts/it.sh": "out=\"$(docker ps)\"\n"}, "runs docker"},
+		{"docker inside a block", map[string]string{"scripts/it.sh": itBegin + "docker info\n" + itEnd}, ""},
+		{"docker exec pg_isready inside a block", map[string]string{"scripts/it.sh": itBegin + "run_bounded 5 probe docker exec c pg_isready -h x\n" + itEnd}, ""},
+		{"docker exec psql inside a block", map[string]string{"scripts/it.sh": itBegin + "docker exec -i c psql -c x\n" + itEnd}, "runs psql"},
+		{"psql inside a block", map[string]string{"scripts/it.sh": itBegin + "psql -c x\n" + itEnd}, "runs psql (never allowed"},
+		{"host pg_isready inside a block", map[string]string{"scripts/it.sh": itBegin + "pg_isready\n" + itEnd}, "runs pg_isready (never allowed"},
+		{"docker after a block", map[string]string{"scripts/it.sh": itBegin + itEnd + "docker info\n"}, "runs docker outside"},
+		{"docker before a block", map[string]string{"scripts/it.sh": "docker info\n" + itBegin + itEnd}, "runs docker outside"},
+		{"unclosed block", map[string]string{"scripts/it.sh": itBegin + "docker info\n"}, "never closed"},
+		{"end with no begin", map[string]string{"scripts/it.sh": itEnd}, "end with no begin"},
+		{"nested block", map[string]string{"scripts/it.sh": itBegin + itBegin + itEnd + itEnd}, "nested"},
+		{"misspelled marker", map[string]string{"scripts/it.sh": "# repocheck: docker-mode start\ndocker info\n"}, "is not a docker-mode marker"},
+		{"bare make in a script", map[string]string{"scripts/it.sh": "if true; then make hidden; fi\n"}, "scripts/it.sh:1 runs a bare `make`"},
+		{"make hint in a script", map[string]string{"scripts/it.sh": "echo \"run make sqlc-install\" >&2\n"}, ""},
+		// Reach outside scripts/: every *.sh in the tree is scanned.
+		{"tools/db.sh runs docker", map[string]string{"tools/db.sh": "docker run x\n"}, "tools/db.sh:1 runs docker outside"},
+		{"marked script outside scripts/", map[string]string{"tools/db.sh": itBegin + "docker run x\n" + itEnd}, ""},
+		{"node_modules is skipped", map[string]string{"node_modules/x/y.sh": "psql -c x\n"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			vs := toolFixture(tc.recipe, tc.files)
+			vs := scriptsRepo(tc.files)
 			if tc.want == "" {
 				wantClean(t, vs)
 				return
@@ -285,33 +355,48 @@ func TestScanToolsRefusesPsqlAndDockerOutsideMarkedBlocks(t *testing.T) {
 	}
 }
 
+// Claim 4.2: a recipe running a script outside scripts/ cannot hide psql.
+func TestScanReachesAScriptARecipeRunsAnywhere(t *testing.T) {
+	vs := fixtureRepo("ci", "ci: ; ./ci/x.sh\n", map[string]string{"ci/x.sh": "psql x\n"})
+	wantViolation(t, vs, "ci/x.sh:1 runs psql")
+}
+
 // Words that merely mention a tool are not uses of it.
 func TestScanToolsIgnoresMentionsThatAreNotUses(t *testing.T) {
-	script := "source scripts/provider.sh\n" +
-		"# docker and psql are named here only in a comment\n" +
+	script := "# docker and psql are named here only in a comment\n" +
 		"echo \"needs docker or psql\" >&2\n" +
 		"if [ \"$IT_SERVICES\" = docker ]; then :; fi\n" +
 		"case \"$IT_SERVICES\" in\n  docker | local) ;;\nesac\n" +
 		"start_docker_services() { :; }\n" +
 		"start_docker_services\n"
-	wantClean(t, toolFixture("./scripts/it.sh", map[string]string{"scripts/it.sh": script, "scripts/provider.sh": "x\n"}))
+	wantClean(t, scriptsRepo(map[string]string{"scripts/it.sh": script}))
 }
 
-func TestScanToolsSkipsOnlyTheDenyScript(t *testing.T) {
-	files := map[string]string{"scripts/deny.sh": "docker psql\n", "scripts/other.sh": "psql\n"}
-	wantClean(t, toolFixture("./scripts/deny.sh", files))
-	wantViolation(t, toolFixture("./scripts/other.sh", files), "runs psql")
-}
-
-func TestClosureFollowsPrerequisitesAndMakeCalls(t *testing.T) {
-	mk := parseMakefile(".PHONY: a b c d\na: b\n\t@$(MAKE) --no-print-directory c\nb:\n\t./scripts/b.sh\nc:\n\tmake d\nd:\n\t@:\ne:\n\t./scripts/e.sh\n")
-	fsys := fixtureFS("", "", map[string]string{"scripts/b.sh": "source ./lib.sh\n", "scripts/lib.sh": "x\n", "scripts/e.sh": "x\n"})
-	r := closure(fsys, mk, []string{"a"})
-	if got := strings.Join(r.targets, ","); got != "a,b,c,d" {
-		t.Fatalf("targets = %s", got)
+// Claim 4.2: only the deny wrapper, at its exact path, is exempt.
+func TestScanToolsExemptsOnlyTheDenyWrapperPath(t *testing.T) {
+	wrapper := "DENIED_TOOLS=(docker psql timeout gtimeout)\ndocker ps\npsql -c x\n"
+	wantClean(t, scriptsRepo(map[string]string{denyWrapper: wrapper}))
+	for _, p := range []string{"scripts/other.sh", "sub/scripts/without-docker.sh"} {
+		t.Run(p, func(t *testing.T) {
+			wantViolation(t, scriptsRepo(map[string]string{p: wrapper}), p+":3 runs psql")
+		})
 	}
-	if got := strings.Join(r.scriptPaths(), ","); got != "scripts/b.sh,scripts/lib.sh" {
-		t.Fatalf("scripts = %s", got)
+	// The wrapper is still checked for a bare make.
+	wantViolation(t, scriptsRepo(map[string]string{denyWrapper: "make x\n"}), denyWrapper+":1 runs a bare `make`")
+}
+
+func TestShellFilesWalksTheWholeTreeButTheSkipSet(t *testing.T) {
+	fsys := fixtureFS("", "", map[string]string{
+		"a.sh": "", "tools/b.sh": "", "x/y/c.sh": "", "scripts/d.txt": "",
+		".git/hooks/e.sh": "", "node_modules/f.sh": "", "vendor/g.sh": "", "third_party/h.sh": "", ".local/i.sh": "",
+		"sub/vendor/j.sh": "",
+	})
+	got, err := shellFiles(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "a.sh,tools/b.sh,x/y/c.sh" {
+		t.Fatalf("shellFiles = %v", got)
 	}
 }
 
@@ -319,13 +404,12 @@ func TestClosureFollowsPrerequisitesAndMakeCalls(t *testing.T) {
 func serviceFixture(services, env string, files map[string]string, mutate func(*config)) []string {
 	wf := fixtureHeader + services + "    steps:\n      - run: make it\n" + env
 	mk := ".PHONY: it\nit:\n\t./scripts/it.sh\n"
-	m := map[string]string{"scripts/it.sh": "source scripts/provider.sh\n", "scripts/provider.sh": "x\n"}
+	m := map[string]string{"scripts/it.sh": "x=1\n", "scripts/provider.sh": "x=1\n"}
 	for k, v := range files {
 		m[k] = v
 	}
 	cfg := fixtureConfig()
 	cfg.uses = nil
-	cfg.dockerScripts = map[string]string{}
 	cfg.providers = map[string]provider{
 		"db":    {script: "scripts/provider.sh", vars: []string{"DB_URL"}},
 		"cache": {script: "scripts/provider.sh", vars: []string{"CACHE_ADDR"}},
@@ -357,161 +441,23 @@ func TestCheckServicesNeedsAProviderAndItsVariables(t *testing.T) {
 	}), "provider script scripts/missing.sh does not exist")
 }
 
-func TestCheckServicesFindsTheIntegrationStepByItsClosure(t *testing.T) {
-	// No step reaches the integration script.
-	wantViolation(t, serviceFixture(svcBoth, envBoth, nil, func(c *config) { c.integrationScript = "scripts/provider.sh.nothere" }),
+func TestCheckServicesFindsTheIntegrationStepByItsDryRun(t *testing.T) {
+	// No step's dry-run runs the integration script.
+	wantViolation(t, serviceFixture(svcBoth, envBoth, nil, func(c *config) { c.integrationScript = "scripts/nothere.sh" }),
 		"found 0")
-	// Two steps reach it.
-	wf := fixtureHeader + svcBoth + "    steps:\n      - run: make it\n" + envBoth + "      - run: make it2\n" + envBoth
-	mk := ".PHONY: it it2\nit:\n\t./scripts/it.sh\nit2:\n\t./scripts/it.sh\n"
-	cfg := fixtureConfig()
-	cfg.uses, cfg.dockerScripts = nil, map[string]string{}
-	cfg.providers = map[string]provider{"db": {script: "scripts/p.sh"}, "cache": {script: "scripts/p.sh"}}
-	cfg.integrationScript = "scripts/it.sh"
-	vs := checkRepo(fixtureFS(wf, mk, map[string]string{"scripts/it.sh": "x\n", "scripts/p.sh": "x\n"}), cfg)
-	wantViolation(t, vs, "found 2")
-	// A job with no services asks nothing of any step.
-	wantClean(t, serviceFixture("", "", nil, nil))
-}
-
-// fetchFixture runs the guard over a repo whose one CI step is `make it`, with
-// the given Makefile text (after the .PHONY line) and script files.
-func fetchFixture(makefileBody string, files map[string]string) []string {
-	wf := fixtureHeader + "    steps:\n      - run: make it\n"
+	// Reached through a prerequisite, the step is still found.
+	wf := fixtureHeader + svcBoth + "    steps:\n      - run: make ci\n" + envBoth
+	mk := "ci: it\nit:\n\tIT=env ./scripts/it.sh\n"
 	cfg := fixtureConfig()
 	cfg.uses = nil
-	cfg.dockerScripts = map[string]string{}
-	return checkRepo(fixtureFS(wf, ".PHONY: it\n"+makefileBody, files), cfg)
-}
-
-// Claim 4.3: a pinned, checksummed download is the one shape that passes.
-func TestScanFetchAcceptsAPinnedVerifiedDownload(t *testing.T) {
-	for name, mk := range map[string]string{
-		"make recipe":            "V := v1.2.3\nit:\n\tcurl -fsSL -o \"$$tmp/x.tgz\" https://h/x/$(V)/x.tgz && got=$$(sha256sum \"$$tmp/x.tgz\") && if [ \"$${got%% *}\" != abc ]; then exit 1; fi\n",
-		"sha256sum -c":           "V := 1.2.3\nit:\n\tcurl -fsSL -o x.tgz https://h/$(V)/x.tgz\n\techo \"abc  x.tgz\" | sha256sum -c -\n",
-		"suffix subst":           "V := v1.2.3\nU = https://h/$(V)/x_$(V:v%=%).tgz\nit:\n\tcurl -fsSLo x.tgz $(U)\n\techo \"abc  x.tgz\" | sha256sum -c -\n",
-		"go install":             "V := v1.2.3\nit:\n\tgo install example.com/m/cmd/t@$(V)\n",
-		"go install literal":     "it:\n\tgo install example.com/m/cmd/t@v0.9.0\n",
-		"plain recipe, no fetch": "it:\n\tgo build ./...\n",
-	} {
-		t.Run(name, func(t *testing.T) { wantClean(t, fetchFixture(mk, nil)) })
-	}
-	script := "V=1.2.3\nURL=https://h/$V/x.tgz\ncurl -fsSL --output \"$tmp\" \"$URL\"\nhave=$(sha256sum \"$tmp\")\nif [ \"$have\" != \"$want\" ]; then exit 1; fi\n"
-	wantClean(t, fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": script}))
-	for name, script := range map[string]string{
-		"equal or exit":             "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\n[ \"$have\" = \"$want\" ] || { echo bad >&2; exit 1; }\n",
-		"else branch exits":         "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\nif [ \"$have\" = \"$want\" ]; then echo ok; else echo bad >&2; exit 2; fi\n",
-		"sha256sum -c under set -e": "set -euo pipefail\ncurl -fsSL -o x https://h/v1.2.3/x\necho \"abc  x\" | sha256sum -c -\n",
-		"two URLs, each verified":   "A=https://h/v1.2.3/a\nB=https://h/v4.5.6/b\nget() {\n  curl -fsSL -o \"$2\" \"$1\"\n  have=$(sha256sum \"$2\")\n  [ \"$have\" = \"$3\" ] || return 4\n}\nget \"$A\" a abc\nget \"$B\" b def\necho \"fetched $A\"\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			wantClean(t, fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": script}))
-		})
-	}
-}
-
-// Claim 4.3, enforcement: a digest counts only when its mismatch stops the
-// unit. Each case hashes the downloaded file and compares something, but goes
-// on to use the file when the digest differs.
-func TestScanFetchRefusesADigestThatDoesNotStopTheUnit(t *testing.T) {
-	for _, tc := range []struct{ name, mk string }{
-		{"mismatch warns and extracts", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && if [ \"$$got\" != abc ]; then echo mismatch >&2; fi; tar -xzf x\n"},
-		{"mismatch exits 0", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && if [ \"$$got\" != abc ]; then exit 0; fi\n"},
-		{"bare hash, then an unrelated comparison", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && sha256sum x && [ \"$$a\" != b ] && exit 1\n"},
-		{"match branch exits", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && if [ \"$$got\" = abc ]; then exit 1; fi\n"},
-		{"equal and exit", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && [ \"$$got\" = abc ] && exit 1\n"},
-		{"sha256sum -c whose failure is ignored", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz\n\techo \"abc  x\" | sha256sum -c - || true\n"},
-		{"sha256sum -c inside an if", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz\n\tif echo \"abc  x\" | sha256sum -c -; then echo ok; fi\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) { wantViolation(t, fetchFixture(tc.mk, nil), "sha256 is checked") })
-	}
-	// A script that does not stop on a failing line goes on past sha256sum -c.
-	vs := fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": "curl -fsSL -o x https://h/v1.2.3/x\necho \"abc  x\" | sha256sum -c -\ntar -xzf x\n"})
-	wantViolation(t, vs, "sha256 is checked")
-}
-
-// Claim 4.3, association: every URL needs a verified download of its own; a
-// verified curl elsewhere in the unit does not vouch for it.
-func TestScanFetchRefusesAURLNoVerifiedDownloadFetches(t *testing.T) {
-	verified := "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\nif [ \"$have\" != \"$want\" ]; then exit 1; fi\n"
-	for _, tc := range []struct{ name, extra string }{
-		{"python one-liner beside a verified curl", "python3 -c 'import urllib.request as u; u.urlretrieve(\"https://h/v2.0.0/y\", \"y\")'\n"},
-		{"variable given to another tool", "Y=https://h/v2.0.0/y\npython3 fetch.py \"$Y\"\n"},
-		{"unverified curl in a function", "get() {\n  curl -fsSL -o \"$2\" \"$1\"\n}\nget https://h/v2.0.0/y y\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			vs := fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": verified + tc.extra})
-			wantViolation(t, vs, "https://h/v2.0.0/y but fetches it with no curl or wget")
-		})
-	}
-	mk := "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && if [ \"$$got\" != abc ]; then exit 1; fi\n\tpython3 -c 'u.urlretrieve(\"https://h/v2.0.0/y\", \"y\")'\n"
-	wantViolation(t, fetchFixture(mk, nil), "https://h/v2.0.0/y but fetches it with no curl or wget")
-}
-
-// Claim 4.3, source builds: sqlc is never built from source, pinned or not:
-// linking it fails under the runner's file-size limit.
-func TestScanFetchRefusesBuildingSqlcFromSource(t *testing.T) {
-	for name, mk := range map[string]string{
-		"go install pinned":  "it:\n\tgo install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1\n",
-		"go install via var": "V := v1.31.1\nit:\n\tgo install github.com/sqlc-dev/sqlc/cmd/sqlc@$(V)\n",
-		"go run pinned":      "it:\n\tgo run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate\n",
-		"go build":           "it:\n\tgo build -o bin/sqlc github.com/sqlc-dev/sqlc/cmd/sqlc\n",
-		"go get":             "it:\n\tgo get github.com/sqlc-dev/sqlc@v1.31.1\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			wantViolation(t, fetchFixture(mk, nil), "builds github.com/sqlc-dev/sqlc from source")
-		})
-	}
-	// A module that only shares the prefix is not sqlc.
-	wantClean(t, fetchFixture("it:\n\tgo install github.com/sqlc-dev/sqlc-gen-x/cmd/x@v1.0.0\n", nil))
-}
-
-func TestScanFetchRefusesEveryUnpinnedOrUnverifiedShape(t *testing.T) {
-	for _, tc := range []struct{ name, mk, want string }{
-		{"curl latest", "it:\n\tcurl -o x https://h/releases/latest/x && sha256sum x && [ a != b ]\n", "not pinned"},
-		{"curl no version", "it:\n\tcurl -o x https://h/x.tgz && sha256sum x && [ a != b ]\n", "not pinned"},
-		{"curl no checksum", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz\n", "sha256 is checked"},
-		{"wget no checksum", "it:\n\twget -O x https://h/v1.2.3/x.tgz\n", "sha256 is checked"},
-		{"curl piped to sh next to an unrelated sha256sum", "it:\n\tsha256sum other.txt && [ a != b ]; curl -fsSL https://h/v1.2.3/i.sh | sh\n", "sha256 is checked"},
-		{"sha256sum of another file", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && sha256sum y && [ a != b ]\n", "sha256 is checked"},
-		{"digest computed, never compared", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && sha256sum x\n", "sha256 is checked"},
-		{"digest of a file not downloaded", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && echo \"abc  y\" | sha256sum -c -\n", "sha256 is checked"},
-		{"url in a python one-liner", "it:\n\tpython3 -c 'import urllib.request as u; u.urlretrieve(\"https://h/v1.2.3/x\", \"x\")'\n", "no curl or wget"},
-		{"url in a python one-liner, latest", "it:\n\tpython3 -c 'u.urlretrieve(\"https://h/latest/x\", \"x\")'\n", "not pinned"},
-		{"go run latest", "it:\n\tgo run example.com/m/cmd/t@latest\n", "not pinned"},
-		{"go install latest", "it:\n\tgo install example.com/m/cmd/t@latest\n", "not pinned"},
-		{"go get no digit", "it:\n\tgo get example.com/m@master\n", "not pinned"},
-		{"go install var latest", "V := latest\nit:\n\tgo install example.com/m/cmd/t@$(V)\n", "not pinned"},
-		{"go install var unresolved", "it:\n\tgo install example.com/m/cmd/t@$(NOWHERE)\n", "not pinned"},
-		{"go install shell version", "V := $(shell git describe)\nit:\n\tgo install example.com/m/cmd/t@$(V)\n", "not pinned"},
-		{"url var unresolved", "it:\n\tcurl -fsSL -o x $(NOWHERE)/x.tgz && sha256sum x && [ a != b ]\n", "resolves nowhere"},
-		{"url var latest", "V := latest\nit:\n\tcurl -fsSL -o x https://h/$(V)/x.tgz && sha256sum x && [ a != b ]\n", "not pinned"},
-		{"apt", "it:\n\tapt install -y postgresql\n", "package manager apt"},
-		{"apt-get", "it:\n\tsudo apt-get install -y postgresql\n", "package manager apt-get"},
-		{"pip", "it:\n\tpip install requests\n", "package manager pip"},
-		{"npm", "it:\n\tnpm install -g x\n", "package manager npm"},
-		{"brew", "it:\n\tbrew install postgresql\n", "package manager brew"},
-		{"brew in a subshell", "it:\n\techo $$(brew --prefix)\n", "package manager brew"},
-	} {
-		t.Run(tc.name, func(t *testing.T) { wantViolation(t, fetchFixture(tc.mk, nil), tc.want) })
-	}
-	for _, tc := range []struct{ name, script, want string }{
-		{"script curl latest", "curl -fsSL -o \"$f\" https://h/latest/x\nsha256sum \"$f\"\n[ \"$a\" != \"$b\" ]\n", "not pinned"},
-		{"script curl no checksum", "curl -fsSL -o \"$f\" https://h/v1.2.3/x\n", "sha256 is checked"},
-		{"script curl | sh next to an unrelated checksum", "sha256sum \"$f\"\n[ \"$a\" != \"$b\" ]\ncurl -fsSL https://h/v1.2.3/i.sh | sh\n", "sha256 is checked"},
-		{"script var latest", "V=latest\ncurl -fsSL -o \"$f\" \"https://h/$V/x\"\nsha256sum \"$f\"\n[ \"$a\" != \"$b\" ]\n", "not pinned"},
-		{"script go run latest", "go run example.com/m@latest\n", "not pinned"},
-		{"script apt", "apt-get install -y x\n", "package manager apt-get"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			vs := fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": tc.script})
-			wantViolation(t, vs, tc.want)
-		})
-	}
-}
-
-// A fetch through a tool with no URL, no go module and no listed package
-// manager is outside the claim.
-func TestScanFetchLeavesOtherToolsAlone(t *testing.T) {
-	wantClean(t, fetchFixture("it:\n\tgit clone repo\n\tgo build ./...\n", nil))
+	cfg.providers = map[string]provider{"db": {script: "scripts/p.sh"}, "cache": {script: "scripts/p.sh"}}
+	cfg.integrationScript = "scripts/it.sh"
+	files := map[string]string{"scripts/it.sh": "x=1\n", "scripts/p.sh": "x=1\n"}
+	wantClean(t, checkRepo(fixtureFS(wf, mk, files), cfg))
+	// Two steps reach it.
+	wf = fixtureHeader + svcBoth + "    steps:\n      - run: make it\n" + envBoth + "      - run: make it2\n" + envBoth
+	mk = ".PHONY: it it2\nit:\n\t./scripts/it.sh\nit2:\n\t./scripts/it.sh\n"
+	wantViolation(t, checkRepo(fixtureFS(wf, mk, files), cfg), "found 2")
+	// A job with no services asks nothing of any step.
+	wantClean(t, serviceFixture("", "", nil, nil))
 }

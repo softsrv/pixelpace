@@ -37,7 +37,13 @@ make prod             # Build production image (multi-stage, distroless, non-roo
 
 Merges into `main` require a pull request with `ci` green. Run `make fmt lint test test-integration` before opening a PR; see [docs/merge-gate.md](docs/merge-gate.md) for details on the merge gate.
 
-To run a single test:
+Run the JavaScript suite directly with Node from the repository root (no npm script needed):
+
+```bash
+node --test web/static/js/*.test.mjs
+```
+
+To run a single Go test:
 ```bash
 go test ./internal/auth/... -run TestJWTRoundTrip
 ./scripts/test-integration.sh -run TestMigration000020ReversibleIntegration  # same throwaway containers as make test-integration; extra args go to go test, and a filter matching no test fails the run
@@ -64,12 +70,30 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 
 | Package | Purpose |
 |---|---|
-| `internal/app/` | `AuthService` and `UserService` — all auth flows, password reset, email verification |
-| `internal/auth/` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
-| `internal/db/` | sqlc-generated repository code; never edit by hand — regenerate with `make sqlc-generate` |
-| `internal/email/` | `Mailer` interface + `SMTPMailer` impl + `NoopMailer` for tests; email templates |
-| `internal/http/` | Router wiring in `router.go`; handlers and middleware in sub-packages |
-| `internal/users/` | Email normalization and validation, password validation |
+| `cmd/app` | Bootstrap: configuration, dependency wiring, background workers, HTTP startup and shutdown |
+| `internal/app` | `AuthService`, `UserService`, `RoomService`, `RaceService`, `QuickMatchService`, `FriendService`, `LeaderboardService`, `Concept2Service`, and `RunTokenCleanup` |
+| `internal/auth` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
+| `internal/concept2` | Concept2 Logbook OAuth and API client; AES-GCM token sealing |
+| `internal/db` | sqlc-generated repository code; never edit by hand — regenerate with `make sqlc-generate` |
+| `internal/email` | `Mailer` interface, `SMTPMailer`, `NoopMailer` for tests, and email templates |
+| `internal/http` | Route registration and middleware wiring in `router.go` |
+| `internal/http/handlers` | Auth and page handlers, rooms and lobby, quick match, race page and WebSocket, leaderboard, and Concept2 |
+| `internal/http/middleware` | Authentication, rate limiting, security headers, body limits, request logging, and request IDs |
+| `internal/realtime` | `Broadcaster` interface, Valkey pub/sub on `race:<id>`, and an in-memory `Fake` for tests |
+| `internal/users` | Email normalization and validation, password validation |
+| `web` | Embeds templates and static assets in the Go binary |
+| `web/templates` | Server-rendered HTML page templates |
+| `web/templates/partials` | Shared HTML fragments |
+| `web/static/js` | PM5 and WebSocket client (`app.js`), race page and its track/results modules, vendored Pixi, and `node:test` tests |
+
+### Product core
+
+- **Rooms and quick match:** `RoomService` manages the lobby, membership, guest readiness and the host's start action. `QuickMatchService` handles quick match. See the room and quick-match routes in [`router.go`](internal/http/router.go).
+- **Races and realtime:** `RaceService` coordinates equipment readiness, race start, sample storage and settlement. `GET /races/{id}/ws` takes telemetry from authenticated participants and streams race events. At startup [`main.go`](cmd/app/main.go) wires the Valkey broadcaster (`VALKEY_ADDR` defaults to `localhost:6379`) so events can reach racers connected to other app instances.
+- **Concept2:** `Concept2Service` manages the Logbook connection and posting; see the Concept2 routes in [`router.go`](internal/http/router.go). Bootstrap starts `RunPoster` when Concept2 is configured and always starts `RunTokenCleanup` (at startup and then daily at 03:00).
+- **Browser:** HTMX updates the lobby and other server-rendered views. `app.js` handles the PM5 and telemetry stream, and `race.mjs` drives the race page and track.
+
+See [Race architecture](docs/architecture.md) for the room and race lifecycle, telemetry and reconnect, and Concept2 result posting.
 
 ### Auth design
 
@@ -115,10 +139,16 @@ For local development, `make dev` brings up the compose stack in `compose.yaml`;
 
 - Go stdlib first; propose libraries with rationale before adding.
 - `html/template` only (not `text/template`) — auto-escaping prevents XSS.
-- No frontend frameworks; HTMX for dynamics.
+- Server-rendered HTML with HTMX for page updates; the race track uses vendored Pixi (`web/static/js/vendor/pixi`), not a frontend application framework.
 - Parameterized SQL only (sqlc enforces this).
 - bcrypt cost factor 12; passwords capped at 72 bytes (bcrypt's input limit) in `users.ValidatePassword`.
 - UUIDv7 via `github.com/google/uuid`.
+
+## Deploy and consumers
+
+On pushes to `main` that pass CI, GitHub Actions publishes `trriplejay/pixelpace` to Docker Hub with `latest` and `sha-<short>` tags. To self-host, use [`deploy/docker-compose.yml`](deploy/docker-compose.yml), which runs that image. Follow the [Docker Compose instructions in the README](README.md#running-with-docker-compose) for setup.
+
+PixelPace retains `github.com/softsrv/starter` as its historical Go module path.
 
 ## Agent skills
 

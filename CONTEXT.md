@@ -18,7 +18,7 @@ _Avoid_: Format, workout type, activity type
 
 **Preset**:
 Defines an activity's win condition and target, chosen from a **fixed preset catalog** — never a freeform value — so results stay comparable within a Leaderboard. Starts with **Fixed Distance** (500m / 1000m / 2000m / 5000m / 10000m — first to reach the target wins, ranked by elapsed time). Designed to extend to **Fixed Time** (5 / 10 / 20 minutes — most distance covered wins) and **Interval** (a sequence of Segments) without a schema redesign.
-_Note_: The UI labels the Preset choice **Piece** (rowing usage: "a 2k piece", "a 20-minute piece"); "Preset" stays the domain and code term. Wire names for the preset stay unchanged from the earlier Race Type naming: form field `race_type_id`, URL query parameter `race_type`, and endpoint `/rooms/{id}/race-type` (decision U1).
+_Note_: The UI labels the Preset choice **Piece** (rowing usage: "a 2k piece", "a 20-minute piece"); "Preset" stays the domain and code term. The HTTP wire names retain the earlier Race Type naming (see [ADR 0004](docs/adr/0004-keep-race-type-wire-names.md)).
 _Avoid_: Race Type, race format, game mode
 
 **Race**:
@@ -47,23 +47,23 @@ A running copy of the app process. Multiple Server Instances exist only for hori
 _Avoid_: Node, replica, pod, instance (when the meaning is ambiguous — always say "Server Instance" or "Connection")
 
 **Connection**:
-A single browser tab or device's live link to a Race. A racer holds at most one active Connection to a given Race at a time — a second tab/device attempting to join is rejected outright, never a takeover. A Race is never paused for a dropped Connection: the client buffers Telemetry Samples locally while disconnected and replays them, each with its original timestamp, once reconnected.
+A single browser tab or device's live link to a Race. A Server Instance accepts at most one active Connection per racer and Race — a second tab/device attempting to join that instance is rejected, never a takeover. A Race is never paused for a dropped Connection. The browser buffers Telemetry Samples locally and submits the remaining samples one per frame when the Connection reopens, each with its original `sampled_at`. The browser removes samples on local socket submission, not on server acknowledgement or persistence. The server does not replay samples.
 _Avoid_: Session (already used for auth device sessions), socket, instance
 
 **Room**:
-The private space where racers gather before a Race starts, entered via a shareable code or a direct invite to a Friend. Only Race activities use a Room; Time Trial and Warmup activities bypass it. Has a Host, and starts once every participant is Ready.
+The private space where racers gather before a Race starts, entered via a shareable code or a direct invite to a Friend. Only Race activities use a Room; Time Trial and Warmup activities bypass it. Has a Host, and starts once every guest (every participant other than the Host) is Ready.
 _Avoid_: Lobby, race room
 
 **Host**:
-The Room participant with control — configures the Race, can kick a non-Ready participant, and triggers the Countdown once everyone is Ready. The Room's creator is Host by default. If the Host leaves, a random remaining participant becomes Host — the same rule for both a manually-formed Room and a Quick Match Room, no best-average preference. If every participant leaves, the Room is dissolved.
+The Room participant with control — configures the Race, can kick a non-Ready participant, and starts the Race (beginning the Countdown) once every guest is Ready. The Room's creator is Host by default. If the Host leaves, or is dropped for unready equipment when the Race begins, the earliest-joined remaining participant becomes Host — the same rule for both a manually-formed Room and a Quick Match Room, no best-average preference. If every participant leaves, the Room is dissolved.
 _Avoid_: Owner, organizer
 
 **Ready**:
-A per-participant status in a Room signaling they're prepared to race. The Host can only start once every participant is Ready, and a Room needs at least 2 participants (max 8) to start. Once started, a begun race stays a race.
+A per-participant status in a Room signaling they're prepared to race. The Host can only start once every guest is Ready (the Host's own flag is not checked), and a Room needs at least 2 participants (max 8) to start. Once started, a begun race stays a race.
 _Avoid_: Ready-up (as a verb, fine informally, but the status itself is "Ready")
 
 **Countdown**:
-The fixed 10-second delay between the Host starting a Race and the Race actually beginning.
+The scheduled delay (10 seconds by default) before the Race actually begins. It starts once equipment readiness has been waited for and unready racers dropped, not at the moment the Host starts the Race.
 _Avoid_: Start delay
 
 **Quick Match**:

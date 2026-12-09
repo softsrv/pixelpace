@@ -3,6 +3,7 @@ package docs_test
 import (
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -182,10 +183,135 @@ func TestKeyPackageRows(t *testing.T) {
 		const nested = "internal/future/nested"
 		fixture := fstest.MapFS{
 			nested + "/doc.go": {Data: []byte("package nested\n")},
-			"web":             {Mode: fs.ModeDir},
+			"web":              {Mode: fs.ModeDir},
 		}
 		if err := checkPackageRows(fixture, claude); err == nil || !strings.Contains(err.Error(), nested) {
 			t.Fatalf("want a missing row for %s, got %v", nested, err)
 		}
 	})
+}
+
+// These are the repository's citation forms. Standalone ADR-0007 (used as
+// hypothetical notation in the agent handbook) is not a citation.
+var (
+	decisionCitation = regexp.MustCompile(`(?i)\b(decision|ADR)[ \t]+` + "`?" + `([A-Z]*[0-9]+)\b`)
+	adrFilename      = regexp.MustCompile(`(?i)^([A-Z]*[0-9]+)(?:-[^/]+)?\.md$`)
+	inlineLink       = regexp.MustCompile(`!?\[[^\]]*\]\(\s*<?([^\s>)]+)>?(?:\s+"[^"]*")?\s*\)`)
+	linkDefinition   = regexp.MustCompile(`(?m)^ {0,3}\[[^\]\n]+\]:[ \t]*<?([^\s>]+)>?`)
+)
+
+// localMarkdownTarget resolves a repository-relative or relative Markdown URL.
+// External URLs and links within the current page are not file targets.
+func localMarkdownTarget(source, dest string) (string, *url.URL) {
+	u, err := url.Parse(dest)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.Path == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(u.Path, "/") {
+		return path.Clean(strings.TrimLeft(u.Path, "/")), u
+	}
+	return path.Join(path.Dir(source), u.Path), u
+}
+
+func decisionKey(id string) string {
+	if normalized := strings.TrimLeft(id, "0"); normalized != "" {
+		return strings.ToUpper(normalized)
+	}
+	return "0"
+}
+
+func checkDecisionCitations(repo fs.FS) error {
+	adrs, err := fs.ReadDir(repo, "docs/adr")
+	if err != nil {
+		return err
+	}
+	ids := make(map[string]bool)
+	for _, entry := range adrs {
+		if match := adrFilename.FindStringSubmatch(entry.Name()); !entry.IsDir() && match != nil {
+			ids[decisionKey(match[1])] = true
+		}
+	}
+	return fs.WalkDir(repo, ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			// Skip third-party Markdown and local build/tool output, not docs.
+			switch {
+			case entry.Name() == "vendor", name == ".git", name == ".local", name == "bin", name == "tmp":
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.EqualFold(path.Ext(name), ".md") {
+			return nil
+		}
+		data, err := fs.ReadFile(repo, name)
+		if err != nil {
+			return err
+		}
+		for _, block := range markdownBlocks(string(data)) {
+			if block.fenced {
+				continue
+			}
+			prose := strings.Join(block.lines, "\n")
+			links := append(inlineLink.FindAllStringSubmatch(prose, -1), linkDefinition.FindAllStringSubmatch(prose, -1)...)
+			for _, match := range links {
+				if strings.HasPrefix(match[0], "!") {
+					continue
+				}
+				target, _ := localMarkdownTarget(name, match[1])
+				if !strings.HasPrefix(target, "docs/adr/") {
+					continue
+				}
+				if info, err := fs.Stat(repo, target); err != nil || !info.Mode().IsRegular() {
+					return fmt.Errorf("%s: ADR link does not resolve to a file: %s", name, target)
+				}
+			}
+			for _, match := range decisionCitation.FindAllStringSubmatch(prose, -1) {
+				if !ids[decisionKey(match[2])] {
+					return fmt.Errorf("%s: unresolved decision citation %q (see docs/adr)", name, match[0])
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func TestDecisionCitations(t *testing.T) {
+	repo := os.DirFS("..")
+	if err := checkDecisionCitations(repo); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, citation, want string }{
+		{"former U1 reference", "(decision U1)", "decision U1"},
+		{"missing ADR number", "See ADR 0099.", "ADR 0099"},
+		{"missing ADR link", "See [ADR 0001](../adr/0001-missing.md).", "docs/adr/0001-missing.md"},
+		{"valid references", "See ADR 0001, ADR 0002, ADR 0003 and [ADR 0004](../adr/0004-keep-race-type-wire-names.md).", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := fstest.MapFS{
+				"docs/guides/note.md":          {Data: []byte(tc.citation)},
+				"web/static/js/vendor/nope.md": {Data: []byte("(decision U999) and [missing](/docs/adr/0999-nope.md)")},
+			}
+			adrs, err := fs.ReadDir(repo, "docs/adr")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range adrs {
+				if !entry.IsDir() {
+					name := path.Join("docs/adr", entry.Name())
+					fixture[name] = &fstest.MapFile{Data: []byte(readDoc(t, repo, name))}
+				}
+			}
+			err = checkDecisionCitations(fixture)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "docs/guides/note.md") {
+				t.Fatalf("want an unresolved citation %q in the note, got %v", tc.want, err)
+			}
+		})
+	}
 }

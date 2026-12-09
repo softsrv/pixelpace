@@ -161,16 +161,30 @@ func checkFetchHelper(helper string) []string {
 	if r, dir, dest, ok := run(missingURL, good, nil); ok {
 		wantNothing("a failed download", 3, r, dir, dest)
 	}
-	for _, d := range []string{"", "abc", good[:63], strings.ToUpper(good), good + "0", "g" + good[1:]} {
-		if r, dir, dest, ok := run(srcURL, d, nil); ok {
-			wantNothing(fmt.Sprintf("the digest %q", d), 2, r, dir, dest)
+	// An invalid digest is refused before any download, and the destination
+	// starts populated (with the very payload, so a helper that keeps a
+	// cache it can no longer verify is caught): nothing may be left there.
+	for _, d := range []string{"", "  ", "abc", good[:63], strings.ToUpper(good), good + "0", "g" + good[1:]} {
+		if r, dir, dest, ok := run(missingURL, d, payload); ok {
+			wantNothing(fmt.Sprintf("the digest %q over a cached file", d), 2, r, dir, dest)
 		}
 	}
-	// Wrong argument count is a usage error.
+	// Wrong argument count is a usage error; with URL and DEST but no
+	// digest, the file at DEST cannot be verified and is removed.
 	if r, err := runBash(work, helper, srcURL); err != nil {
 		bad("%v", err)
 	} else if r.exit != 2 {
 		bad("run with one argument: exit %d, want 2", r.exit)
+	}
+	n++
+	if dir := filepath.Join(work, fmt.Sprintf("case%d", n)); os.Mkdir(dir, 0o755) != nil {
+		bad("cannot create %s", dir)
+	} else if dest := filepath.Join(dir, "out.bin"); os.WriteFile(dest, payload, 0o644) != nil {
+		bad("cannot write %s", dest)
+	} else if r, err := runBash(dir, helper, missingURL, dest); err != nil {
+		bad("%v", err)
+	} else {
+		wantNothing("run with no digest over a cached file", 2, r, dir, dest)
 	}
 	// Sourced, it defines fetch_verified and never exits the sourcing shell.
 	dir := filepath.Join(work, "sourced")
@@ -214,11 +228,13 @@ func TestFetchHelperCheckRefusesBrokenHelpers(t *testing.T) {
 	for _, tc := range []struct{ name, old, new, want string }{
 		{"exits 0 on a mismatch", "    return 4\n", "    return 0\n", "a checksum mismatch: exit 0, want 4"},
 		{"exits non-zero but leaves the file", "  if [ \"$have\" != \"$want\" ]; then\n    rm -f \"$partial\"\n", "  if [ \"$have\" != \"$want\" ]; then\n    mv -f \"$partial\" \"$dest\"\n", "a checksum mismatch: left a file at the destination"},
-		{"accepts an empty or short digest", "^[0-9a-f]{64}$", "^[0-9a-f]*$", `the digest "": exit 4, want 2`},
+		{"accepts an empty or short digest", "^[0-9a-f]{64}$", "^[0-9a-f]*$", `the digest "" over a cached file: exit 3, want 2`},
+		{"keeps the cache on an invalid digest", "    _fetch_verified_clear \"$dest\" || return 2\n", "", `the digest "" over a cached file: left a file at the destination`},
+		{"keeps the cache on a missing digest", "      _fetch_verified_clear \"$2\" || true\n", "      :\n", "run with no digest over a cached file: left a file at the destination"},
 		{"leaves a partial file", "  if [ \"$have\" != \"$want\" ]; then\n    rm -f \"$partial\"\n", "  if [ \"$have\" != \"$want\" ]; then\n", ".partial."},
 		{"keeps a failed download's partial file", "  if [ \"$status\" -ne 0 ]; then\n    rm -f \"$partial\"\n", "  if [ \"$status\" -ne 0 ]; then\n", "a failed download: left"},
 		{"reuses a corrupt cache", "    if [ \"$have\" = \"$want\" ]; then\n      return 0\n    fi\n", "    return 0\n", "a corrupt cached file: the destination does not hold the verified file"},
-		{"exits the sourcing shell", "    return 2\n  fi\n  if [ -f", "    exit 2\n  fi\n  if [ -f", "sourced: want the shell to go on"},
+		{"exits the sourcing shell", "    return 2\n  fi\n  if [ -e", "    exit 2\n  fi\n  if [ -e", "sourced: want the shell to go on"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if n := strings.Count(string(src), tc.old); n != 1 {

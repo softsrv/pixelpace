@@ -138,16 +138,47 @@ func TestFetchVerifiedExecuted(t *testing.T) {
 		})
 	}
 
-	t.Run("a bad digest never removes a cached dest", func(t *testing.T) {
-		dest := filepath.Join(t.TempDir(), "sqlc.tar.gz")
+	t.Run("a bad digest removes a cached dest, even one that matched", func(t *testing.T) {
+		for name, digest := range map[string]string{"empty": "", "short": want[:63], "blank": "  "} {
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				dest := filepath.Join(dir, "sqlc.tar.gz")
+				if err := os.WriteFile(dest, good, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if r := runHelper(t, missingURL, dest, digest); r.exit != 2 {
+					t.Fatalf("exit = %d, want 2; stderr: %s", r.exit, r.stderr)
+				}
+				if names := dirEntries(t, dir); len(names) != 0 {
+					t.Errorf("dest dir holds %v after a bad digest, want nothing", names)
+				}
+			})
+		}
+	})
+
+	t.Run("a missing digest argument removes a cached dest", func(t *testing.T) {
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "sqlc.tar.gz")
 		if err := os.WriteFile(dest, good, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if r := runHelper(t, missingURL, dest, ""); r.exit != 2 {
-			t.Fatalf("exit = %d, want 2; stderr: %s", r.exit, r.stderr)
+		if r := runHelper(t, missingURL, dest); r.exit != 2 || !strings.Contains(r.stderr, "usage:") {
+			t.Fatalf("exit = %d, want 2 with usage; stderr: %s", r.exit, r.stderr)
 		}
-		if got, err := os.ReadFile(dest); err != nil || string(got) != string(good) {
-			t.Errorf("cached dest changed: %q, %v", got, err)
+		if names := dirEntries(t, dir); len(names) != 0 {
+			t.Errorf("dest dir holds %v after a missing digest, want nothing", names)
+		}
+	})
+
+	t.Run("a cached dest that cannot be removed fails, never reused", func(t *testing.T) {
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "sqlc.tar.gz")
+		if err := os.Mkdir(dest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r := runHelper(t, srcURL, dest, want)
+		if r.exit != 3 || !strings.Contains(r.stderr, "is a directory") {
+			t.Fatalf("exit = %d, want 3 naming the directory; stderr: %s", r.exit, r.stderr)
 		}
 	})
 

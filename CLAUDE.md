@@ -37,7 +37,13 @@ make prod             # Build production image (multi-stage, distroless, non-roo
 
 Merges into `main` require a pull request with `ci` green. Run `make fmt lint test test-integration` before opening a PR; see [docs/merge-gate.md](docs/merge-gate.md) for details on the merge gate.
 
-To run a single test:
+Run the JavaScript suite directly with Node from the repository root (no npm script needed):
+
+```bash
+node --test web/static/js/*.test.mjs
+```
+
+To run a single Go test:
 ```bash
 go test ./internal/auth/... -run TestJWTRoundTrip
 ./scripts/test-integration.sh -run TestMigration000020ReversibleIntegration  # same throwaway containers as make test-integration; extra args go to go test, and a filter matching no test fails the run

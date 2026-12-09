@@ -26,6 +26,15 @@ case "$IT_SERVICES" in
     ;;
 esac
 
+# Per-file migration time limit in whole seconds, honoured in both modes (the
+# old psql loop bounded each file by it); handed to the migrator's -timeout.
+MIGRATION_TIMEOUT="${MIGRATION_TIMEOUT:-120}"
+if ! [[ "$MIGRATION_TIMEOUT" =~ ^[0-9]+$ ]] || [ "$((10#$MIGRATION_TIMEOUT))" -eq 0 ]; then
+  echo "Error: MIGRATION_TIMEOUT=${MIGRATION_TIMEOUT} is not valid; give a positive whole number of seconds" >&2
+  exit 2
+fi
+MIGRATION_TIMEOUT="$((10#$MIGRATION_TIMEOUT))"
+
 # State read by cleanup: set before the trap so it never meets an unbound name.
 SUCCESS=0
 DOCKER_RUN_INCOMPLETE=0
@@ -115,7 +124,6 @@ start_docker_services() {
   PULL_TIMEOUT="${PULL_TIMEOUT:-600}"
   DOCKER_TIMEOUT="${DOCKER_TIMEOUT:-60}"
   PROBE_TIMEOUT="${PROBE_TIMEOUT:-5}"
-  MIGRATION_TIMEOUT="${MIGRATION_TIMEOUT:-120}"
 
   if ! run_bounded 15 "docker info" docker info >/dev/null 2>&1; then
     echo "Error: Docker is not running or unreachable (docker info failed or timed out)" >&2
@@ -259,8 +267,10 @@ fi
 
 # Both modes apply the migrations the same way, to the URL in the environment
 # (the one given in env mode, the container's in docker mode), and stop on the
-# first failure.
-if ! go run ./cmd/migrate-test; then
+# first failure. The migrator refuses a database that is already migrated: each
+# run needs a fresh, disposable database (docker mode makes one; in env mode
+# the caller supplies one).
+if ! go run ./cmd/migrate-test -timeout "${MIGRATION_TIMEOUT}s"; then
   echo "Error: applying migrations failed" >&2
   exit 1
 fi
@@ -269,9 +279,11 @@ fi
 # unreachable, and a skip is not a failure to go test, so this run checks for it.
 # Extra arguments (e.g. -run TestName) are forwarded to go test. ${@+"$@"} keeps
 # bash 3.2 (macOS) from treating an empty "$@" as unbound under set -u.
+# -count=1 turns off test result caching (build caching stays): the PASS lines
+# checked below must come from this run against these services, never a replay.
 TEST_LOG="$(mktemp)"
 set +e
-go test -tags integration -p 1 -timeout "${IT_TIMEOUT:-15m}" -v ./... ${@+"$@"} 2>&1 | tee "$TEST_LOG"
+go test -count=1 -tags integration -p 1 -timeout "${IT_TIMEOUT:-15m}" -v ./... ${@+"$@"} 2>&1 | tee "$TEST_LOG"
 test_rc=${PIPESTATUS[0]}
 set -e
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,25 +112,98 @@ func TestRunRefusesBeforeAnyConnection(t *testing.T) {
 	}
 }
 
-// Claim 2.10: an address that does not answer fails within the connect
-// timeout plus a margin. A fast refusal or "unreachable" also passes; only a
-// run that outlasts the bound fails.
-func TestRunConnectTimeoutBoundsUnreachableDatabase(t *testing.T) {
+// Claim 2.10: a server that accepts TCP but never sends the PostgreSQL
+// handshake must not hang the run: it fails with a connect error within the
+// connect timeout plus a margin. The listener must have accepted, so a fast
+// refusal cannot pass, and the test has its own deadline so an unbounded
+// connect fails it rather than hanging it.
+func TestRunConnectTimeoutBoundsStalledHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("no loopback listener: %v", err)
+	}
+	defer ln.Close()
+	var accepted atomic.Int32
+	var held []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			mu.Lock()
+			held = append(held, c) // hold it open, read nothing, answer nothing
+			mu.Unlock()
+		}
+	}()
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+
 	dir := writeFiles(t, map[string]string{"000001_a.up.sql": "SELECT 1"})
-	env := map[string]string{"TEST_DATABASE_URL": "postgres://u:p@10.255.255.1:5432/db"}
+	env := map[string]string{"TEST_DATABASE_URL": "postgres://u:p@" + ln.Addr().String() + "/db?sslmode=disable"}
 
+	type result struct {
+		code    int
+		stderr  string
+		elapsed time.Duration
+	}
+	done := make(chan result, 1)
 	start := time.Now()
-	code, _, stderr := runWith([]string{"-dir", dir, "-connect-timeout", "1s"}, env)
-	elapsed := time.Since(start)
+	go func() {
+		code, _, stderr := runWith([]string{"-dir", dir, "-connect-timeout", "1s"}, env)
+		done <- result{code, stderr, time.Since(start)}
+	}()
 
-	if code == 0 {
-		t.Fatalf("exit 0 against an unreachable database; stderr=%q", stderr)
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("migrator still connecting after 10s with -connect-timeout 1s: the connect is unbounded")
 	}
-	if !strings.Contains(stderr, "connect") {
-		t.Fatalf("stderr %q is not a connect error", stderr)
+	if accepted.Load() == 0 {
+		t.Fatalf("the stalled listener never accepted a connection; the run did not reach the handshake (stderr=%q)", r.stderr)
 	}
-	if elapsed > 4*time.Second {
-		t.Fatalf("run took %s, want within 1s connect timeout plus margin", elapsed)
+	if r.code == 0 {
+		t.Fatalf("exit 0 against a server that never answers; stderr=%q", r.stderr)
+	}
+	if !strings.Contains(r.stderr, "connect") {
+		t.Fatalf("stderr %q is not a connect error", r.stderr)
+	}
+	if r.elapsed < 900*time.Millisecond {
+		t.Fatalf("run ended after %s, before the 1s connect timeout: it failed for another reason (stderr=%q)", r.elapsed, r.stderr)
+	}
+	if r.elapsed > 4*time.Second {
+		t.Fatalf("run took %s, want within the 1s connect timeout plus margin", r.elapsed)
+	}
+}
+
+// The freshness rule (finding env-retry-reapplies-nonrepeatable-migrations):
+// an empty target passes; any existing relation refuses, naming the schema
+// and telling the operator to supply a fresh database.
+func TestRefuseMigrated(t *testing.T) {
+	if err := refuseMigrated("public", nil); err != nil {
+		t.Fatalf("empty schema refused: %v", err)
+	}
+	for _, existing := range [][]string{
+		{"users"},
+		{"a", "b", "c", "d", "e", "f", "schema_migrations"},
+	} {
+		err := refuseMigrated("public", existing)
+		if err == nil {
+			t.Fatalf("existing %v: not refused", existing)
+		}
+		for _, want := range []string{`"public"`, existing[0], "fresh", "never drops"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("existing %v: error %q does not mention %q", existing, err, want)
+			}
+		}
 	}
 }
 

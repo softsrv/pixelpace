@@ -11,8 +11,8 @@ make dev-stop         # docker compose down (plain `docker compose down` works t
 make run              # Run without hot-reload
 make build            # Compile to ./bin/app
 make test             # Run unit tests
-make test-integration # Run integration tests (default IT_SERVICES=docker: starts disposable Postgres and Valkey containers, needs Docker and GNU `timeout`/`gtimeout`; IT_SERVICES=env: uses the TEST_DATABASE_URL and VALKEY_ADDR you give and needs neither. Either way it applies db/migrations with `go run ./cmd/migrate-test`, runs integration-tagged tests one package at a time with -p 1, and fails if any test skips or none runs)
-make test-integration-env # CI's form: IT_SERVICES=env with docker, psql, timeout and gtimeout denied (scripts/without-docker.sh); needs TEST_DATABASE_URL and VALKEY_ADDR
+make test-integration # Run integration tests (default IT_SERVICES=docker: starts disposable Postgres and Valkey containers, needs Docker and GNU `timeout`/`gtimeout`; IT_SERVICES=env: uses the TEST_DATABASE_URL and VALKEY_ADDR you give and needs neither; the database must be fresh and disposable, one per run: the migrator refuses one whose schema already holds tables (a retry needs a new database) and never drops or resets it. Either way it applies db/migrations with `go run ./cmd/migrate-test` (per-file limit MIGRATION_TIMEOUT seconds, default 120), runs integration-tagged tests one package at a time with -p 1 and -count=1 (no cached results), and fails if any test skips or none runs)
+make test-integration-env # CI's form: IT_SERVICES=env with docker, psql, timeout and gtimeout denied (scripts/without-docker.sh); needs TEST_DATABASE_URL (a fresh database) and VALKEY_ADDR
 make test-cover       # Run tests with HTML coverage report
 make fmt              # gofmt the repo
 make lint             # golangci-lint run
@@ -72,6 +72,8 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 | Package | Purpose |
 |---|---|
 | `cmd/app` | Bootstrap: configuration, dependency wiring, background workers, HTTP startup and shutdown |
+| `cmd/migrate-test` | Test-database migrator: applies `db/migrations/*.up.sql` in order with pgx (no psql), refusing a database that is already migrated; used by `make test-integration` |
+| `scripts` | Go tests of `scripts/test-integration.sh` (its modes, run under `scripts/without-docker.sh`) |
 | `internal/app` | `AuthService`, `UserService`, `RoomService`, `RaceService`, `QuickMatchService`, `FriendService`, `LeaderboardService`, `Concept2Service`, and `RunTokenCleanup` |
 | `internal/auth` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
 | `internal/concept2` | Concept2 Logbook OAuth and API client; AES-GCM token sealing |
@@ -81,6 +83,7 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 | `internal/http/handlers` | Auth and page handlers, rooms and lobby, quick match, race page and WebSocket, leaderboard, and Concept2 |
 | `internal/http/middleware` | Authentication, rate limiting, security headers, body limits, request logging, and request IDs |
 | `internal/realtime` | `Broadcaster` interface, Valkey pub/sub on `race:<id>`, and an in-memory `Fake` for tests |
+| `internal/sqlcinstall` | Tests only: drive the real `make sqlc-install` offline (pinned release, sha256 check, install dir) |
 | `internal/users` | Email normalization and validation, password validation |
 | `web` | Embeds templates and static assets in the Go binary |
 | `web/templates` | Server-rendered HTML page templates |

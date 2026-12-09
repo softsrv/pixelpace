@@ -169,3 +169,37 @@ func TestApplyEnforcesPerFileTimeout(t *testing.T) {
 		t.Fatal("the timed-out file's changes were committed")
 	}
 }
+
+// Fresh-database contract: a second run against an already-migrated target is
+// refused before any file is applied, with an error telling the operator to
+// supply a fresh database, and nothing in the target is dropped or changed.
+func TestRunRefusesAlreadyMigratedTarget(t *testing.T) {
+	admin, dsn := scratchSchema(t)
+	dir := writeFiles(t, map[string]string{
+		"000001_a.up.sql": "CREATE TABLE runs (n serial PRIMARY KEY); INSERT INTO runs DEFAULT VALUES;",
+	})
+	env := map[string]string{"TEST_DATABASE_URL": dsn}
+
+	if code, _, stderr := runWith([]string{"-dir", dir}, env); code != 0 {
+		t.Fatalf("first run on an empty schema: exit %d, stderr=%q", code, stderr)
+	}
+	code, stdout, stderr := runWith([]string{"-dir", dir}, env)
+	if code == 0 {
+		t.Fatal("second run against the migrated schema exited 0")
+	}
+	for _, want := range []string{"refusing to migrate", schemaOf(t), "fresh"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr %q does not mention %q", stderr, want)
+		}
+	}
+	if strings.Contains(stdout, "applied") {
+		t.Errorf("a file was applied after the refusal: %q", stdout)
+	}
+	var n int
+	if err := admin.QueryRow(context.Background(), "SELECT count(*) FROM "+schemaOf(t)+".runs").Scan(&n); err != nil {
+		t.Fatalf("the migrated table is gone after the refusal: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("runs has %d rows, want 1: the refused run changed the target", n)
+	}
+}

@@ -6,6 +6,10 @@
 // Each file is sent as one multi-statement Exec (simple protocol), so it runs
 // as a single implicit transaction: a failure or a timeout leaves none of that
 // file's changes behind.
+//
+// It needs a fresh, disposable database per run: before applying any file it
+// refuses a target schema that already holds a table, view or sequence (the
+// migrations are not repeatable), and it never drops or resets a database.
 package main
 
 import (
@@ -76,6 +80,11 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	}
 	defer conn.Close(context.Background())
 
+	if err := checkFresh(conn, *connectTimeout); err != nil {
+		fmt.Fprintf(stderr, "migrate-test: %v\n", err)
+		return 1
+	}
+
 	for _, f := range files {
 		if err := apply(conn, f, *fileTimeout); err != nil {
 			fmt.Fprintf(stderr, "migrate-test: %v\n", err)
@@ -132,6 +141,57 @@ func connect(dsn string, timeout time.Duration) (*pgx.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return pgx.ConnectConfig(ctx, cfg)
+}
+
+// existingRelationsSQL lists the tables, views and sequences already in the
+// schema the migrations would write to (the first schema on search_path).
+const existingRelationsSQL = `SELECT c.relname
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = current_schema()
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+ORDER BY c.relname`
+
+// checkFresh refuses a target that already holds relations: the migrations
+// are not repeatable (000006 renames a column), so a second run against the
+// same database fails part-way. The contract is a fresh, disposable database
+// per run; this never drops or resets anything.
+func checkFresh(conn *pgx.Conn, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var schema *string
+	if err := conn.QueryRow(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
+		return fmt.Errorf("check target is fresh: %w", err)
+	}
+	rows, err := conn.Query(ctx, existingRelationsSQL)
+	if err != nil {
+		return fmt.Errorf("check target is fresh: %w", err)
+	}
+	existing, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("check target is fresh: %w", err)
+	}
+	name := ""
+	if schema != nil {
+		name = *schema
+	}
+	return refuseMigrated(name, existing)
+}
+
+// refuseMigrated is the freshness rule: any existing relation in the target
+// schema means the database was already migrated (or is not a throwaway one),
+// and the run is refused before any file is applied.
+func refuseMigrated(schema string, existing []string) error {
+	if len(existing) == 0 {
+		return nil
+	}
+	shown := existing
+	if len(shown) > 5 {
+		shown = shown[:5]
+	}
+	return fmt.Errorf("refusing to migrate: schema %q already holds %d relation(s) (%s); "+
+		"migrations are not repeatable, so supply a fresh, empty database for each run "+
+		"(this tool never drops or resets one)", schema, len(existing), strings.Join(shown, ", "))
 }
 
 // apply runs one migration file as a single Exec bounded by timeout. The

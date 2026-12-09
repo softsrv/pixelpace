@@ -67,7 +67,7 @@ test:
 	go test ./...
 
 # Services: IT_SERVICES=docker (default) starts containers; IT_SERVICES=env
-# uses the TEST_DATABASE_URL and VALKEY_ADDR you give.
+# uses the TEST_DATABASE_URL (a fresh, empty database each run) and VALKEY_ADDR you give.
 test-integration:
 	./scripts/test-integration.sh
 

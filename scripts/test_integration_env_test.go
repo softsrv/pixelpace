@@ -124,11 +124,13 @@ func TestIntegrationScriptEnvMode(t *testing.T) {
 		t.Fatalf("env mode ran denied tools: %q", got)
 	}
 	calls := r.read(t, "calls")
-	if !strings.Contains(calls, "run ./cmd/migrate-test") {
-		t.Errorf("migrator was not run; go calls:\n%s", calls)
+	if !strings.Contains(calls, "run ./cmd/migrate-test -timeout 120s") {
+		t.Errorf("migrator was not run with the default 120s per-file timeout; go calls:\n%s", calls)
 	}
-	if !strings.Contains(calls, "test -tags integration -p 1 ") {
-		t.Errorf("go test was not run with -tags integration -p 1; go calls:\n%s", calls)
+	// -count=1 disables test result caching, so the PASS lines the script
+	// checks cannot be replayed from an earlier run.
+	if !strings.Contains(calls, "test -count=1 -tags integration -p 1 ") {
+		t.Errorf("go test was not run with -count=1 -tags integration -p 1; go calls:\n%s", calls)
 	}
 	// Claim 2.9: the supplied values reach the migrator and go test unchanged.
 	for _, c := range []struct{ file, want string }{
@@ -194,5 +196,35 @@ func TestIntegrationScriptDefaultsToDocker(t *testing.T) {
 	}
 	if calls := r.read(t, "calls"); calls != "" {
 		t.Errorf("go was called although docker mode never got services:\n%s", calls)
+	}
+}
+
+// MIGRATION_TIMEOUT (whole seconds, as the old psql loop read it) reaches the
+// migrator's -timeout in env mode; an invalid value is refused before go runs.
+func TestIntegrationScriptMigrationTimeout(t *testing.T) {
+	base := []string{"IT_SERVICES=env", "TEST_DATABASE_URL=postgres://u:p@h:1/x", "VALKEY_ADDR=v:1"}
+
+	r := runScript(t, append(base, "MIGRATION_TIMEOUT=7"))
+	if r.exit != 0 {
+		t.Fatalf("exit = %d, want 0\nstderr:\n%s", r.exit, r.stderr)
+	}
+	calls := r.read(t, "calls")
+	if !strings.Contains(calls, "run ./cmd/migrate-test -timeout 7s") {
+		t.Errorf("MIGRATION_TIMEOUT=7 did not reach the migrator as -timeout 7s; go calls:\n%s", calls)
+	}
+
+	for _, bad := range []string{"0", "abc", "5s", "-3"} {
+		t.Run("invalid "+bad, func(t *testing.T) {
+			r := runScript(t, append(base, "MIGRATION_TIMEOUT="+bad))
+			if r.exit == 0 {
+				t.Fatalf("exit = 0 for MIGRATION_TIMEOUT=%s", bad)
+			}
+			if !strings.Contains(r.stderr, "MIGRATION_TIMEOUT="+bad) {
+				t.Errorf("stderr does not name the value:\n%s", r.stderr)
+			}
+			if calls := r.read(t, "calls"); calls != "" {
+				t.Errorf("go was called despite the invalid value:\n%s", calls)
+			}
+		})
 	}
 }

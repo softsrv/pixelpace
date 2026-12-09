@@ -51,19 +51,19 @@ A single browser tab or device's live link to a Race. A Server Instance accepts 
 _Avoid_: Session (already used for auth device sessions), socket, instance
 
 **Room**:
-The private space where racers gather before a Race starts, entered via a shareable code or a direct invite to a Friend. Only Race activities use a Room; Time Trial and Warmup activities bypass it. Has a Host, and starts once every participant is Ready.
+The private space where racers gather before a Race starts, entered via a shareable code or a direct invite to a Friend. Only Race activities use a Room; Time Trial and Warmup activities bypass it. Has a Host, and starts once every guest (every participant other than the Host) is Ready.
 _Avoid_: Lobby, race room
 
 **Host**:
-The Room participant with control — configures the Race, can kick a non-Ready participant, and triggers the Countdown once everyone is Ready. The Room's creator is Host by default. If the Host leaves, a random remaining participant becomes Host — the same rule for both a manually-formed Room and a Quick Match Room, no best-average preference. If every participant leaves, the Room is dissolved.
+The Room participant with control — configures the Race, can kick a non-Ready participant, and starts the Race (beginning the Countdown) once every guest is Ready. The Room's creator is Host by default. If the Host leaves, or is dropped for unready equipment when the Race begins, the earliest-joined remaining participant becomes Host — the same rule for both a manually-formed Room and a Quick Match Room, no best-average preference. If every participant leaves, the Room is dissolved.
 _Avoid_: Owner, organizer
 
 **Ready**:
-A per-participant status in a Room signaling they're prepared to race. The Host can only start once every participant is Ready, and a Room needs at least 2 participants (max 8) to start. Once started, a begun race stays a race.
+A per-participant status in a Room signaling they're prepared to race. The Host can only start once every guest is Ready (the Host's own flag is not checked), and a Room needs at least 2 participants (max 8) to start. Once started, a begun race stays a race.
 _Avoid_: Ready-up (as a verb, fine informally, but the status itself is "Ready")
 
 **Countdown**:
-The fixed 10-second delay between the Host starting a Race and the Race actually beginning.
+The scheduled delay (10 seconds by default) before the Race actually begins. It starts once equipment readiness has been waited for and unready racers dropped, not at the moment the Host starts the Race.
 _Avoid_: Start delay
 
 **Quick Match**:

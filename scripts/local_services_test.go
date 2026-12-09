@@ -565,8 +565,8 @@ func startWrapper(t *testing.T, tmp, ending string, allowFail bool, extra ...str
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer outF.Close()
-	defer errF.Close()
+	defer closeOrLog(t, "wrapper stdout", outF)
+	defer closeOrLog(t, "wrapper stderr", errF)
 	w.cmd = exec.Command("bash", "-c", `source "$LIB"; `+wrapperScript)
 	w.cmd.Env = libEnv(append([]string{"LIB=" + libPath(t), "TMPDIR=" + tmp, "ENDING=" + ending}, extra...)...)
 	w.cmd.Stdout, w.cmd.Stderr = outF, errF
@@ -789,7 +789,7 @@ func assertStopped(t *testing.T, w *wrapper) {
 	for _, addr := range []string{w.pgURL, w.valkey} {
 		c, err := net.DialTimeout("tcp", "127.0.0.1:"+portOf(t, addr), time.Second)
 		if err == nil {
-			c.Close()
+			closeOrLog(t, "probe connection", c)
 			t.Errorf("port of %s still accepts connections", addr)
 		}
 	}
@@ -804,7 +804,7 @@ func valkeyCmd(t *testing.T, addr, cmd string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer closeOrLog(t, "valkey connection", c)
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := c.Write([]byte(cmd + "\r\n")); err != nil {
 		t.Fatal(err)
@@ -833,7 +833,11 @@ func TestStartLocalServices(t *testing.T) {
 	if err != nil {
 		t.Fatalf("trust-auth TCP connection as the URL says: %v", err)
 	}
-	defer conn.Close(ctx)
+	defer func() {
+		if err := conn.Close(ctx); err != nil {
+			t.Logf("closing postgres connection: %v", err)
+		}
+	}()
 
 	var version, user, db, fsync string
 	if err := conn.QueryRow(ctx, `SELECT version(), current_user, current_database(), current_setting('fsync')`).Scan(&version, &user, &db, &fsync); err != nil {
@@ -1028,7 +1032,7 @@ func startIndependentValkey(t *testing.T, dir string) (*exec.Cmd, string) {
 		t.Fatal(err)
 	}
 	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
-	l.Close()
+	closeOrLog(t, "port-finding listener", l)
 	c := exec.Command(strings.TrimSpace(r.stdout), "--port", port, "--bind", "127.0.0.1",
 		"--save", "", "--appendonly", "no", "--dir", dir)
 	c.Dir = dir
@@ -1040,7 +1044,7 @@ func startIndependentValkey(t *testing.T, dir string) (*exec.Cmd, string) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
-			conn.Close()
+			closeOrLog(t, "probe connection", conn)
 			if got := valkeyCmd(t, addr, "PING"); got == "+PONG\r\n" {
 				return c, addr
 			}
@@ -1060,14 +1064,16 @@ func TestValkeyPortTaken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer closeOrLog(t, "port-holding listener", l)
 	go func() {
 		for {
 			c, err := l.Accept()
 			if err != nil {
 				return
 			}
-			c.Close()
+			// This goroutine can outlive the test, where t.Logf panics;
+			// the listener only holds the port, so a close error is moot.
+			_ = c.Close()
 		}
 	}()
 	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)

@@ -67,7 +67,11 @@ func TestRunRefusesBeforeAnyConnection(t *testing.T) {
 	if err != nil {
 		t.Skipf("no loopback listener: %v", err)
 	}
-	defer ln.Close()
+	defer func() {
+		if err := ln.Close(); err != nil {
+			t.Logf("closing listener: %v", err)
+		}
+	}()
 	var accepted atomic.Int32
 	go func() {
 		for {
@@ -76,7 +80,8 @@ func TestRunRefusesBeforeAnyConnection(t *testing.T) {
 				return
 			}
 			accepted.Add(1)
-			c.Close()
+			// The listener only counts connections; a close error is moot.
+			_ = c.Close()
 		}
 	}()
 	dsn := "postgres://u:p@" + ln.Addr().String() + "/db?sslmode=disable"
@@ -122,7 +127,11 @@ func TestRunConnectTimeoutBoundsStalledHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no loopback listener: %v", err)
 	}
-	defer ln.Close()
+	defer func() {
+		if err := ln.Close(); err != nil {
+			t.Logf("closing listener: %v", err)
+		}
+	}()
 	var accepted atomic.Int32
 	var held []net.Conn
 	var mu sync.Mutex
@@ -142,7 +151,9 @@ func TestRunConnectTimeoutBoundsStalledHandshake(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, c := range held {
-			c.Close()
+			if err := c.Close(); err != nil {
+				t.Logf("closing held connection: %v", err)
+			}
 		}
 	}()
 

@@ -48,6 +48,8 @@ func main() {
 
 // run is the whole command: it parses args, refuses bad input before any
 // connection, then connects and applies the files. It returns the exit code.
+// A write to stdout or stderr that fails is ignored: there is no other
+// channel to report it on, and the exit code still carries the outcome.
 func run(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("migrate-test", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -58,39 +60,43 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		return 2
 	}
 	if *fileTimeout <= 0 || *connectTimeout <= 0 {
-		fmt.Fprintln(stderr, "migrate-test: -timeout and -connect-timeout must be positive")
+		_, _ = fmt.Fprintln(stderr, "migrate-test: -timeout and -connect-timeout must be positive")
 		return 2
 	}
 
 	dsn := getenv(envDatabaseURL)
 	if dsn == "" {
-		fmt.Fprintf(stderr, "migrate-test: %s is unset or empty\n", envDatabaseURL)
+		_, _ = fmt.Fprintf(stderr, "migrate-test: %s is unset or empty\n", envDatabaseURL)
 		return 2
 	}
 	files, err := migrationFiles(*dir)
 	if err != nil {
-		fmt.Fprintf(stderr, "migrate-test: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "migrate-test: %v\n", err)
 		return 2
 	}
 
 	conn, err := connect(dsn, *connectTimeout)
 	if err != nil {
-		fmt.Fprintf(stderr, "migrate-test: connect: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "migrate-test: connect: %v\n", err)
 		return 1
 	}
-	defer conn.Close(context.Background())
+	defer func() {
+		if err := conn.Close(context.Background()); err != nil {
+			_, _ = fmt.Fprintf(stderr, "migrate-test: close: %v\n", err)
+		}
+	}()
 
 	if err := checkFresh(conn, *connectTimeout); err != nil {
-		fmt.Fprintf(stderr, "migrate-test: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "migrate-test: %v\n", err)
 		return 1
 	}
 
 	for _, f := range files {
 		if err := apply(conn, f, *fileTimeout); err != nil {
-			fmt.Fprintf(stderr, "migrate-test: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "migrate-test: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "applied %s\n", filepath.Base(f))
+		_, _ = fmt.Fprintf(stdout, "applied %s\n", filepath.Base(f))
 	}
 	return 0
 }

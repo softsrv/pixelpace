@@ -3,6 +3,7 @@ package scripts
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -32,15 +33,13 @@ func writeExe(t *testing.T, dir, name, body string) string {
 	return p
 }
 
-// startSleep starts an unrelated long-lived process the test owns.
-func startSleep(t *testing.T) *exec.Cmd {
+// closeOrLog closes c and logs a close error: such an error says nothing
+// about the outcome under test, so it is reported, not fatal.
+func closeOrLog(t *testing.T, what string, c io.Closer) {
 	t.Helper()
-	c := exec.Command("sleep", "120")
-	if err := c.Start(); err != nil {
-		t.Fatal(err)
+	if err := c.Close(); err != nil {
+		t.Logf("closing %s: %v", what, err)
 	}
-	t.Cleanup(func() { _ = c.Process.Kill(); _, _ = c.Process.Wait() })
-	return c
 }
 
 // requireLinuxProc skips a test that reads /proc/<pid> (directly or through
@@ -192,7 +191,7 @@ func startHolder(t *testing.T, lock, cwd, name string, args ...string) *exec.Cmd
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer closeOrLog(t, "lock file", f)
 	c := exec.Command(name, args...)
 	c.Dir = cwd
 	c.ExtraFiles = []*os.File{f}
@@ -552,7 +551,7 @@ func TestValkeyAnswersIsBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer closeOrLog(t, "listener", l)
 	var (
 		mu   sync.Mutex
 		held []net.Conn
@@ -561,7 +560,7 @@ func TestValkeyAnswersIsBounded(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, c := range held {
-			c.Close()
+			closeOrLog(t, "held connection", c)
 		}
 	}()
 	go func() {

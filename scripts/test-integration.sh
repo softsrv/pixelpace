@@ -4,16 +4,62 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Every docker call runs under a time limit so a stalled registry or a wedged
-# daemon fails the run with a named step instead of hanging it.
-if command -v timeout >/dev/null 2>&1; then
-  TIMEOUT_BIN=timeout
-elif command -v gtimeout >/dev/null 2>&1; then
-  TIMEOUT_BIN=gtimeout
-else
-  echo "Error: 'timeout' (GNU coreutils) is required to bound docker calls; install coreutils (macOS: brew install coreutils for gtimeout)" >&2
-  exit 1
-fi
+# Where the services come from, chosen by IT_SERVICES (unset means docker):
+#   docker  start Postgres and Valkey containers for this run, as before.
+#   env     use the TEST_DATABASE_URL and VALKEY_ADDR given (CI's service
+#           containers). Nothing else is started, so no docker, psql or
+#           GNU timeout is needed.
+IT_SERVICES="${IT_SERVICES-docker}"
+case "$IT_SERVICES" in
+  docker) ;;
+  env)
+    for var in TEST_DATABASE_URL VALKEY_ADDR; do
+      if [ -z "${!var:-}" ]; then
+        echo "Error: IT_SERVICES=env needs ${var} set to a non-empty value" >&2
+        exit 2
+      fi
+    done
+    ;;
+  *)
+    echo "Error: IT_SERVICES=${IT_SERVICES} is not valid; use env or docker (unset means docker)" >&2
+    exit 2
+    ;;
+esac
+
+# State read by cleanup: set before the trap so it never meets an unbound name.
+SUCCESS=0
+DOCKER_RUN_INCOMPLETE=0
+TEST_LOG=""
+SUFFIX=""
+PG_CONTAINER=""
+VALKEY_CONTAINER=""
+TIMEOUT_BIN=""
+
+cleanup() {
+  local rc=$? clean=0
+  trap - EXIT INT TERM HUP
+  if [ "$IT_SERVICES" = docker ]; then
+    remove_run_containers || clean=1
+    if [ "$DOCKER_RUN_INCOMPLETE" -eq 1 ]; then
+      # A killed `docker run` client can leave the daemon creating the container
+      # after the first removal; sweep by label again to catch it.
+      for _ in 1 2 3; do
+        sleep 3
+        remove_run_containers || clean=1
+      done
+    fi
+  fi
+  if [ -n "$TEST_LOG" ]; then
+    rm -f "$TEST_LOG"
+  fi
+  if [ "$rc" -eq 0 ] && { [ "$SUCCESS" -ne 1 ] || [ "$clean" -ne 0 ]; }; then
+    rc=1
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM HUP
+
+# ---- Docker mode only: the functions below run only when IT_SERVICES=docker.
 
 # run_bounded <secs> <step> <cmd...>: run cmd with a time limit; on timeout name the step.
 run_bounded() {
@@ -25,64 +71,6 @@ run_bounded() {
   fi
   return "$status"
 }
-
-PULL_TIMEOUT="${PULL_TIMEOUT:-600}"
-DOCKER_TIMEOUT="${DOCKER_TIMEOUT:-60}"
-PROBE_TIMEOUT="${PROBE_TIMEOUT:-5}"
-MIGRATION_TIMEOUT="${MIGRATION_TIMEOUT:-120}"
-
-if ! run_bounded 15 "docker info" docker info >/dev/null 2>&1; then
-  echo "Error: Docker is not running or unreachable (docker info failed or timed out)" >&2
-  exit 1
-fi
-
-PG_IMAGE="postgres:17"
-VALKEY_IMAGE="valkey/valkey"
-
-SUFFIX="${$}_${RANDOM}"
-PG_CONTAINER="pixelpace-it-${SUFFIX}-pg"
-VALKEY_CONTAINER="pixelpace-it-${SUFFIX}-valkey"
-HOST_LABEL="$(hostname 2>/dev/null || echo unknown)"
-UID_LABEL="$(id -u)"
-LABEL_ARGS=(
-  --label "pixelpace-it=1"
-  --label "pixelpace-it.run=${SUFFIX}"
-  --label "pixelpace-it.pid=$$"
-  --label "pixelpace-it.host=${HOST_LABEL}"
-  --label "pixelpace-it.uid=${UID_LABEL}"
-)
-TEST_LOG=""
-
-# Startup sweep: remove containers left by an earlier run on this host whose
-# process is gone (SIGKILL, host crash). A live run's containers are never touched.
-if stale="$(run_bounded 15 "docker ps (stale sweep)" docker ps -a \
-  --filter "label=pixelpace-it=1" \
-  --filter "label=pixelpace-it.host=${HOST_LABEL}" \
-  --filter "label=pixelpace-it.uid=${UID_LABEL}" \
-  --format '{{.ID}} {{.Label "pixelpace-it.pid"}}')"; then
-  while read -r cid cpid; do
-    [ -n "$cid" ] || continue
-    if [ -n "$cpid" ]; then
-      if ps -p "$cpid" >/dev/null 2>&1 || kill -0 "$cpid" 2>/dev/null; then
-        continue
-      fi
-      kill_err="$(LC_ALL=C kill -0 "$cpid" 2>&1 || true)"
-      case "$kill_err" in
-        *"Operation not permitted"*|*"operation not permitted"*|*"EPERM"*)
-          continue
-          ;;
-      esac
-    fi
-    echo "Removing stale integration container ${cid} (run pid ${cpid:-unknown} is gone)"
-    run_bounded 30 "docker rm (stale ${cid})" docker rm -f -v "$cid" >/dev/null ||
-      echo "Warning: could not remove stale container ${cid}; remove it with: docker rm -f -v ${cid}" >&2
-  done <<<"$stale"
-else
-  echo "Warning: could not list stale integration containers; continuing" >&2
-fi
-
-SUCCESS=0
-DOCKER_RUN_INCOMPLETE=0
 
 # remove_run_containers: remove every container labelled with this run, plus
 # both names (a name can exist before its labels are visible). Prints the
@@ -110,121 +98,172 @@ remove_run_containers() {
   return 0
 }
 
-cleanup() {
-  local rc=$? clean=0
-  trap - EXIT INT TERM HUP
-  remove_run_containers || clean=1
-  if [ "$DOCKER_RUN_INCOMPLETE" -eq 1 ]; then
-    # A killed `docker run` client can leave the daemon creating the container
-    # after the first removal; sweep by label again to catch it.
-    for _ in 1 2 3; do
-      sleep 3
-      remove_run_containers || clean=1
-    done
+# start_docker_services: start both containers, wait until they answer, and
+# export TEST_DATABASE_URL and VALKEY_ADDR for the migrator and go test.
+start_docker_services() {
+  # Every docker call runs under a time limit so a stalled registry or a wedged
+  # daemon fails the run with a named step instead of hanging it.
+  if command -v timeout >/dev/null 2>&1; then
+    TIMEOUT_BIN=timeout
+  elif command -v gtimeout >/dev/null 2>&1; then
+    TIMEOUT_BIN=gtimeout
+  else
+    echo "Error: GNU coreutils 'timeout' (or 'gtimeout') is required to bound service calls; install GNU coreutils" >&2
+    exit 1
   fi
-  if [ -n "$TEST_LOG" ]; then
-    rm -f "$TEST_LOG"
+
+  PULL_TIMEOUT="${PULL_TIMEOUT:-600}"
+  DOCKER_TIMEOUT="${DOCKER_TIMEOUT:-60}"
+  PROBE_TIMEOUT="${PROBE_TIMEOUT:-5}"
+  MIGRATION_TIMEOUT="${MIGRATION_TIMEOUT:-120}"
+
+  if ! run_bounded 15 "docker info" docker info >/dev/null 2>&1; then
+    echo "Error: Docker is not running or unreachable (docker info failed or timed out)" >&2
+    exit 1
   fi
-  if [ "$rc" -eq 0 ] && { [ "$SUCCESS" -ne 1 ] || [ "$clean" -ne 0 ]; }; then
-    rc=1
+
+  PG_IMAGE="postgres:17"
+  VALKEY_IMAGE="valkey/valkey"
+
+  SUFFIX="${$}_${RANDOM}"
+  PG_CONTAINER="pixelpace-it-${SUFFIX}-pg"
+  VALKEY_CONTAINER="pixelpace-it-${SUFFIX}-valkey"
+  HOST_LABEL="$(hostname 2>/dev/null || echo unknown)"
+  UID_LABEL="$(id -u)"
+  LABEL_ARGS=(
+    --label "pixelpace-it=1"
+    --label "pixelpace-it.run=${SUFFIX}"
+    --label "pixelpace-it.pid=$$"
+    --label "pixelpace-it.host=${HOST_LABEL}"
+    --label "pixelpace-it.uid=${UID_LABEL}"
+  )
+
+  # Startup sweep: remove containers left by an earlier run on this host whose
+  # process is gone (SIGKILL, host crash). A live run's containers are never touched.
+  if stale="$(run_bounded 15 "docker ps (stale sweep)" docker ps -a \
+    --filter "label=pixelpace-it=1" \
+    --filter "label=pixelpace-it.host=${HOST_LABEL}" \
+    --filter "label=pixelpace-it.uid=${UID_LABEL}" \
+    --format '{{.ID}} {{.Label "pixelpace-it.pid"}}')"; then
+    while read -r cid cpid; do
+      [ -n "$cid" ] || continue
+      if [ -n "$cpid" ]; then
+        if ps -p "$cpid" >/dev/null 2>&1 || kill -0 "$cpid" 2>/dev/null; then
+          continue
+        fi
+        kill_err="$(LC_ALL=C kill -0 "$cpid" 2>&1 || true)"
+        case "$kill_err" in
+          *"Operation not permitted"*|*"operation not permitted"*|*"EPERM"*)
+            continue
+            ;;
+        esac
+      fi
+      echo "Removing stale integration container ${cid} (run pid ${cpid:-unknown} is gone)"
+      run_bounded 30 "docker rm (stale ${cid})" docker rm -f -v "$cid" >/dev/null ||
+        echo "Warning: could not remove stale container ${cid}; remove it with: docker rm -f -v ${cid}" >&2
+    done <<<"$stale"
+  else
+    echo "Warning: could not list stale integration containers; continuing" >&2
   fi
-  exit "$rc"
+
+  for image in "$PG_IMAGE" "$VALKEY_IMAGE"; do
+    if ! run_bounded "$PULL_TIMEOUT" "docker pull ${image}" docker pull "$image" >/dev/null; then
+      echo "Error: Failed to pull image: ${image}" >&2
+      exit 1
+    fi
+  done
+
+  if ! run_bounded "$DOCKER_TIMEOUT" "docker run ${PG_IMAGE}" docker run -d \
+    --name "$PG_CONTAINER" \
+    "${LABEL_ARGS[@]}" \
+    -e POSTGRES_USER=postgres \
+    -e POSTGRES_PASSWORD=postgres \
+    -e POSTGRES_DB=pixelpace_test \
+    -p 127.0.0.1::5432 \
+    "$PG_IMAGE" >/dev/null; then
+    DOCKER_RUN_INCOMPLETE=1
+    echo "Error: Failed to start Postgres container" >&2
+    exit 1
+  fi
+
+  if ! run_bounded "$DOCKER_TIMEOUT" "docker run ${VALKEY_IMAGE}" docker run -d \
+    --name "$VALKEY_CONTAINER" \
+    "${LABEL_ARGS[@]}" \
+    -p 127.0.0.1::6379 \
+    "$VALKEY_IMAGE" >/dev/null; then
+    DOCKER_RUN_INCOMPLETE=1
+    echo "Error: Failed to start Valkey container" >&2
+    exit 1
+  fi
+
+  # No pipeline here: under errexit+pipefail a failing `docker port` inside a
+  # pipeline would exit before the named error below could be printed.
+  if ! PG_PORT_RAW="$(run_bounded 15 "docker port (Postgres)" docker port "$PG_CONTAINER" 5432)"; then
+    echo "Error: Failed to obtain mapped host port for Postgres (docker port failed)" >&2
+    exit 1
+  fi
+  if ! VALKEY_PORT_RAW="$(run_bounded 15 "docker port (Valkey)" docker port "$VALKEY_CONTAINER" 6379)"; then
+    echo "Error: Failed to obtain mapped host port for Valkey (docker port failed)" >&2
+    exit 1
+  fi
+  PG_PORT="${PG_PORT_RAW%%$'\n'*}"
+  PG_PORT="${PG_PORT##*:}"
+  VALKEY_PORT="${VALKEY_PORT_RAW%%$'\n'*}"
+  VALKEY_PORT="${VALKEY_PORT##*:}"
+
+  if [ -z "$PG_PORT" ] || [ -z "$VALKEY_PORT" ]; then
+    echo "Error: Failed to obtain mapped host ports for containers" >&2
+    exit 1
+  fi
+
+  READY_ATTEMPTS="${READY_ATTEMPTS:-60}"
+  READY_INTERVAL="${READY_INTERVAL:-1}"
+
+  pg_ready=0
+  for ((i = 1; i <= READY_ATTEMPTS; i++)); do
+    # Probe over TCP: the image's init-phase temp server listens only on the unix
+    # socket, so a socket probe can pass just before that server shuts down.
+    if run_bounded "$PROBE_TIMEOUT" "pg_isready probe" docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d pixelpace_test >/dev/null 2>&1; then
+      pg_ready=1
+      break
+    fi
+    sleep "$READY_INTERVAL"
+  done
+
+  if [ "$pg_ready" -ne 1 ]; then
+    echo "Error: Postgres failed to become ready within timeout (${READY_ATTEMPTS} attempts)" >&2
+    exit 1
+  fi
+
+  valkey_ready=0
+  for ((i = 1; i <= READY_ATTEMPTS; i++)); do
+    if run_bounded "$PROBE_TIMEOUT" "valkey-cli ping probe" docker exec "$VALKEY_CONTAINER" valkey-cli ping >/dev/null 2>&1; then
+      valkey_ready=1
+      break
+    fi
+    sleep "$READY_INTERVAL"
+  done
+
+  if [ "$valkey_ready" -ne 1 ]; then
+    echo "Error: Valkey failed to become ready within timeout (${READY_ATTEMPTS} attempts)" >&2
+    exit 1
+  fi
+
+  export TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:${PG_PORT}/pixelpace_test?sslmode=disable"
+  export VALKEY_ADDR="127.0.0.1:${VALKEY_PORT}"
 }
-trap cleanup EXIT INT TERM HUP
 
-for image in "$PG_IMAGE" "$VALKEY_IMAGE"; do
-  if ! run_bounded "$PULL_TIMEOUT" "docker pull ${image}" docker pull "$image" >/dev/null; then
-    echo "Error: Failed to pull image: ${image}" >&2
-    exit 1
-  fi
-done
-
-if ! run_bounded "$DOCKER_TIMEOUT" "docker run ${PG_IMAGE}" docker run -d \
-  --name "$PG_CONTAINER" \
-  "${LABEL_ARGS[@]}" \
-  -e POSTGRES_USER=postgres \
-  -e POSTGRES_PASSWORD=postgres \
-  -e POSTGRES_DB=pixelpace_test \
-  -p 127.0.0.1::5432 \
-  "$PG_IMAGE" >/dev/null; then
-  DOCKER_RUN_INCOMPLETE=1
-  echo "Error: Failed to start Postgres container" >&2
-  exit 1
+if [ "$IT_SERVICES" = docker ]; then
+  start_docker_services
 fi
 
-if ! run_bounded "$DOCKER_TIMEOUT" "docker run ${VALKEY_IMAGE}" docker run -d \
-  --name "$VALKEY_CONTAINER" \
-  "${LABEL_ARGS[@]}" \
-  -p 127.0.0.1::6379 \
-  "$VALKEY_IMAGE" >/dev/null; then
-  DOCKER_RUN_INCOMPLETE=1
-  echo "Error: Failed to start Valkey container" >&2
+# Both modes apply the migrations the same way, to the URL in the environment
+# (the one given in env mode, the container's in docker mode), and stop on the
+# first failure.
+if ! go run ./cmd/migrate-test; then
+  echo "Error: applying migrations failed" >&2
   exit 1
 fi
-
-# No pipeline here: under errexit+pipefail a failing `docker port` inside a
-# pipeline would exit before the named error below could be printed.
-if ! PG_PORT_RAW="$(run_bounded 15 "docker port (Postgres)" docker port "$PG_CONTAINER" 5432)"; then
-  echo "Error: Failed to obtain mapped host port for Postgres (docker port failed)" >&2
-  exit 1
-fi
-if ! VALKEY_PORT_RAW="$(run_bounded 15 "docker port (Valkey)" docker port "$VALKEY_CONTAINER" 6379)"; then
-  echo "Error: Failed to obtain mapped host port for Valkey (docker port failed)" >&2
-  exit 1
-fi
-PG_PORT="${PG_PORT_RAW%%$'\n'*}"
-PG_PORT="${PG_PORT##*:}"
-VALKEY_PORT="${VALKEY_PORT_RAW%%$'\n'*}"
-VALKEY_PORT="${VALKEY_PORT##*:}"
-
-if [ -z "$PG_PORT" ] || [ -z "$VALKEY_PORT" ]; then
-  echo "Error: Failed to obtain mapped host ports for containers" >&2
-  exit 1
-fi
-
-READY_ATTEMPTS="${READY_ATTEMPTS:-60}"
-READY_INTERVAL="${READY_INTERVAL:-1}"
-
-pg_ready=0
-for ((i = 1; i <= READY_ATTEMPTS; i++)); do
-  # Probe over TCP: the image's init-phase temp server listens only on the unix
-  # socket, so a socket probe can pass just before that server shuts down.
-  if run_bounded "$PROBE_TIMEOUT" "pg_isready probe" docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d pixelpace_test >/dev/null 2>&1; then
-    pg_ready=1
-    break
-  fi
-  sleep "$READY_INTERVAL"
-done
-
-if [ "$pg_ready" -ne 1 ]; then
-  echo "Error: Postgres failed to become ready within timeout (${READY_ATTEMPTS} attempts)" >&2
-  exit 1
-fi
-
-valkey_ready=0
-for ((i = 1; i <= READY_ATTEMPTS; i++)); do
-  if run_bounded "$PROBE_TIMEOUT" "valkey-cli ping probe" docker exec "$VALKEY_CONTAINER" valkey-cli ping >/dev/null 2>&1; then
-    valkey_ready=1
-    break
-  fi
-  sleep "$READY_INTERVAL"
-done
-
-if [ "$valkey_ready" -ne 1 ]; then
-  echo "Error: Valkey failed to become ready within timeout (${READY_ATTEMPTS} attempts)" >&2
-  exit 1
-fi
-
-for f in $(printf '%s\n' db/migrations/*.up.sql | sort); do
-  echo "Applying migration: $f"
-  if ! run_bounded "$MIGRATION_TIMEOUT" "migration $f" docker exec -i "$PG_CONTAINER" psql -U postgres -d pixelpace_test -v ON_ERROR_STOP=1 < "$f" >/dev/null; then
-    echo "Error: Migration failed: $f" >&2
-    exit 1
-  fi
-done
-
-export TEST_DATABASE_URL="postgres://postgres:postgres@127.0.0.1:${PG_PORT}/pixelpace_test?sslmode=disable"
-export VALKEY_ADDR="127.0.0.1:${VALKEY_PORT}"
 
 # -v so every skip is visible: the integration tests skip when their service is
 # unreachable, and a skip is not a failure to go test, so this run checks for it.

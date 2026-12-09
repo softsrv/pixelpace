@@ -29,7 +29,7 @@ export
 # Make-only: keep the bare `export` above from running `uname` for every recipe.
 unexport SQLC_INSTALL_DIR SQLC SQLC_OS SQLC_ARCH SQLC_SHA256 SQLC_URL
 
-.PHONY: dev dev-logs dev-stop air run build test fmt lint \
+.PHONY: dev dev-logs dev-stop air run build test test-integration test-integration-env fmt lint \
         daisyui-install pixi-install tailwind tailwind-watch \
         migrate-up migrate-down migrate-create migrate-status \
         sqlc-install sqlc-generate sqlc-check \
@@ -66,8 +66,15 @@ build:
 test:
 	go test ./...
 
+# Services: IT_SERVICES=docker (default) starts containers; IT_SERVICES=env
+# uses the TEST_DATABASE_URL and VALKEY_ADDR you give.
 test-integration:
 	./scripts/test-integration.sh
+
+# CI's form: env mode with docker, psql, timeout and gtimeout denied, so the
+# run fails if env mode ever needs one of them.
+test-integration-env:
+	IT_SERVICES=env ./scripts/without-docker.sh ./scripts/test-integration.sh
 
 test-cover:
 	go test -coverprofile=coverage.out ./...

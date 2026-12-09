@@ -11,7 +11,8 @@ make dev-stop         # docker compose down (plain `docker compose down` works t
 make run              # Run without hot-reload
 make build            # Compile to ./bin/app
 make test             # Run unit tests
-make test-integration # Run integration tests (starts disposable Postgres and Valkey containers via Docker, applies migrations, and runs integration-tagged tests one package at a time with -p 1; fails if any test skips or none runs; needs Docker and GNU `timeout` — on macOS `gtimeout` from coreutils)
+make test-integration # Run integration tests (default IT_SERVICES=docker: starts disposable Postgres and Valkey containers, needs Docker and GNU `timeout`/`gtimeout`; IT_SERVICES=env: uses the TEST_DATABASE_URL and VALKEY_ADDR you give and needs neither. Either way it applies db/migrations with `go run ./cmd/migrate-test`, runs integration-tagged tests one package at a time with -p 1, and fails if any test skips or none runs)
+make test-integration-env # CI's form: IT_SERVICES=env with docker, psql, timeout and gtimeout denied (scripts/without-docker.sh); needs TEST_DATABASE_URL and VALKEY_ADDR
 make test-cover       # Run tests with HTML coverage report
 make fmt              # gofmt the repo
 make lint             # golangci-lint run

@@ -4,6 +4,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -15,7 +17,10 @@ import (
 // integration script, and the docker-mode markers of
 // scripts/test-integration.sh are what keeps docker out of the rest of it.
 // The sqlc download reaches the verified-fetch helper with the pinned URL and
-// digest, and breaking that download in the real tree is caught (claim 4.3).
+// digest, the scripts holding the hard cases (the loopback /dev/tcp probe,
+// without-docker.sh's DENIED_TOOLS) pass unedited, and each listed break of a
+// copy of the real tree is caught: by checkRepo, by the provider probe
+// (claim 4.9) or by the helper check (claim 4.8).
 
 // repoRoot finds the repository by walking up from the test's directory to
 // go.mod, so the test does not depend on how deep this package sits.
@@ -69,6 +74,10 @@ func edit(t *testing.T, m fstest.MapFS, file, old, new string) {
 	m[file] = &fstest.MapFile{Data: []byte(strings.Replace(src, old, new, 1))}
 }
 
+// sqlcHelperCall is the sqlc download as Make prints it: the helper, a URL
+// under the pinned release, a destination and a 64-hex digest.
+var sqlcHelperCall = regexp.MustCompile(`\./scripts/fetch-verified\.sh "https://github\.com/sqlc-dev/sqlc/releases/download/v1\.31\.1/[^" ]+" "[^"]+" "[0-9a-f]{64}"`)
+
 func TestRepoCI(t *testing.T) {
 	root := os.DirFS(repoRoot(t))
 	cfg := realConfig()
@@ -76,6 +85,56 @@ func TestRepoCI(t *testing.T) {
 	t.Run("the real job passes the guard", func(t *testing.T) {
 		for _, v := range checkRepo(root, cfg) {
 			t.Error(v)
+		}
+	})
+
+	// The scripts that hold the guard's hard cases (a loopback /dev/tcp
+	// probe, the DENIED_TOOLS data naming docker and psql) are scanned, not
+	// skipped, so their passing above is not vacuous.
+	t.Run("the real scripts with hard cases are scanned", func(t *testing.T) {
+		files, err := shellFiles(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []struct{ file, holds string }{
+			{"scripts/local-services.sh", `"/dev/tcp/127.0.0.1/$port"`},
+			{"scripts/without-docker.sh", "DENIED_TOOLS=(docker psql"},
+			{cfg.integrationScript, dockerBegin},
+		} {
+			if !slices.Contains(files, want.file) {
+				t.Errorf("the guard's walk does not reach %s (found %v)", want.file, files)
+				continue
+			}
+			src, err := fs.ReadFile(root, want.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(src), want.holds) {
+				t.Errorf("%s no longer holds %q; this case no longer tests what it says", want.file, want.holds)
+			}
+		}
+	})
+
+	// The provider link is checked by running the script (claim 4.9): a copy
+	// of the real scripts with the source line removed must be refused.
+	t.Run("the integration script no longer sourcing the provider", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, f := range []string{"test-integration.sh", "local-services.sh", "fetch-verified.sh"} {
+			b, err := fs.ReadFile(root, "scripts/"+f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f == "test-integration.sh" {
+				m := fstest.MapFS{f: &fstest.MapFile{Data: b}}
+				edit(t, m, f, "source \"$(dirname \"${BASH_SOURCE[0]}\")/local-services.sh\"\n", "")
+				b = m[f].Data
+			}
+			if err := os.WriteFile(filepath.Join(dir, f), b, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if ps := checkProviderLoads(filepath.Join(dir, "test-integration.sh")); !violationsContain(ps, "did not reach the local provider") {
+			t.Errorf("want the probe to refuse the script that no longer sources the provider, got %q", ps)
 		}
 	})
 
@@ -113,6 +172,10 @@ func TestRepoCI(t *testing.T) {
 				t.Errorf("the dry-run of the CI steps does not print %q:\n%s", want, all.String())
 			}
 		}
+		// The helper call carries the pinned release URL and a full digest.
+		if !sqlcHelperCall.MatchString(all.String()) {
+			t.Errorf("the dry-run of the CI steps has no helper call matching %s:\n%s", sqlcHelperCall, all.String())
+		}
 		if steps := integrationStep(texts, cfg); len(steps) != 1 {
 			t.Errorf("exactly one step must reach the integration script, found %v", steps)
 		}
@@ -143,6 +206,10 @@ func TestRepoCI(t *testing.T) {
 			"the URL https://example.com/x"},
 		"the local provider downloads with wget": {"scripts/local-services.sh", `fetch_verified "$VALKEY_URL"`, `wget -O - "$VALKEY_URL" >`,
 			"downloads outside scripts/fetch-verified.sh: runs wget"},
+		"sqlc built from source behind env": {"Makefile", `./scripts/fetch-verified.sh "$(SQLC_URL)" "$$tmp/sqlc.tar.gz" "$(SQLC_SHA256)" || exit 1; \`, `env GOBIN=x go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 || exit 1; \`,
+			"runs go install"},
+		"the port probe aimed at a named remote host": {"scripts/local-services.sh", `"/dev/tcp/127.0.0.1/$port"`, `"/dev/tcp/example.com/80"`,
+			`opens /dev/tcp to the host "example.com"`},
 		"the port probe aimed off loopback": {"scripts/local-services.sh", `"/dev/tcp/127.0.0.1/$port"`, `"/dev/tcp/$host/$port"`,
 			`opens /dev/tcp to the host "$host"`},
 	} {
@@ -155,6 +222,24 @@ func TestRepoCI(t *testing.T) {
 			}
 		})
 	}
+
+	// The real helper edited to install the file despite a mismatch is
+	// refused by the helper check run in the same go test (claim 4.8).
+	t.Run("the helper installing the file despite a mismatch", func(t *testing.T) {
+		src, err := fs.ReadFile(root, fetchHelper)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := fstest.MapFS{fetchHelper: &fstest.MapFile{Data: src}}
+		edit(t, m, fetchHelper, "  if [ \"$have\" != \"$want\" ]; then\n    rm -f \"$partial\"\n", "  if [ \"$have\" != \"$want\" ]; then\n    mv -f \"$partial\" \"$dest\"\n")
+		broken := filepath.Join(t.TempDir(), "fetch-verified.sh")
+		if err := os.WriteFile(broken, m[fetchHelper].Data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if ps := checkFetchHelper(broken); !violationsContain(ps, "a checksum mismatch: left a file at the destination") {
+			t.Errorf("want the helper check to refuse the broken helper, got %q", ps)
+		}
+	})
 
 	t.Run("the runner-docker markers are what allows docker in the script", func(t *testing.T) {
 		src, err := fs.ReadFile(root, cfg.integrationScript)

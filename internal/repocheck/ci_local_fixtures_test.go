@@ -313,6 +313,13 @@ func TestDryRunKeepsCIsMakeContext(t *testing.T) {
 			nil, "runs psql"},
 		{"a file an earlier step installs", "", "TOOL = $(if $(wildcard .local/bin/tool),psql,true)\nit:\n\t$(TOOL) -c x\n",
 			nil, "runs psql"},
+		// CI's real state: the tool installed, an optional marker absent.
+		// Neither the clean tree nor the all-present one selects psql.
+		{"an installed tool with an optional marker absent", "", "TOOL = $(if $(wildcard .local/bin/tool),$(if $(wildcard .local/marker),true,psql),true)\nit:\n\t$(TOOL) -c x\n",
+			nil, "runs psql"},
+		{"a marker present with the tool absent", "", "TOOL = $(if $(wildcard .local/bin/tool),true,$(if $(wildcard ci/marker),docker run x,true))\nit:\n\t$(TOOL)\n",
+			nil, "runs docker"},
+		{"more wildcard paths than the bound", "", "X := $(wildcard a b c d e f g)\nit:\n\t@:\n", nil, "presence combination of at most 6"},
 		{"ifdef", "", "ifdef FOO\nX := a\nendif\nit:\n\t@:\n", nil, `"ifdef FOO" depends on whether CI's runner defines a variable`},
 		{"ifndef", "", "ifndef FOO\nX := a\nendif\nit:\n\t@:\n", nil, `"ifndef FOO" depends on whether`},
 		{"$(origin)", "", "X := $(origin FOO)\nit:\n\t@:\n", nil, "uses $(origin...), whose answer"},
@@ -327,6 +334,9 @@ func TestDryRunKeepsCIsMakeContext(t *testing.T) {
 	wantClean(t, envRepo("", "TOOL := $(file <ci/tool)\nit:\n\t$(TOOL) -c x\n", map[string]string{"ci/tool": "true"}))
 	wantClean(t, envRepo("        env:\n          DB_CLIENT: \"true\"\n", "it:\n\t$(DB_CLIENT) -c x\n", nil))
 	wantClean(t, envRepo("", "TOOL = $(if $(wildcard .local/bin/tool),.local/bin/tool,true)\nit:\n\t$(TOOL) -c x\n", nil))
+	// Six absent paths, every combination of them clean, is within the bound;
+	// a path under another present path is enumerated as that directory.
+	wantClean(t, envRepo("", "X := $(wildcard a b c d e/f e)\nit:\n\t@:\n", nil))
 }
 
 // Claim 4.2: the Makefile's includes are a closed set.

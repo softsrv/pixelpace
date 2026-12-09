@@ -42,8 +42,10 @@ var sandboxTools = []string{"uname", "tr", "sed"}
 // sandboxTools only, so the caller's MAKEFLAGS, GOFLAGS or SQLC_* cannot
 // change the answer. A file a $(wildcard ...) names that the tree lacks may be
 // created by an earlier step (sqlc-install makes the sqlc that sqlc-check
-// selects), so Make is asked twice: as the tree is, and with every such path
-// present; both texts are returned. What the guard cannot reproduce fails
+// selects), so Make is asked once for every presence combination of those
+// paths (the tree as it is, each path alone, ..., all of them; at most
+// maxPresencePaths paths, more fails closed) and every distinct text is
+// returned. What the guard cannot reproduce fails
 // closed: a wildcard path outside the copy or a pattern matching nothing, an
 // undefined variable (--warn-undefined-variables writes to stderr), a step
 // env that sets PATH. Make is called by its absolute path, so $(MAKE)
@@ -141,25 +143,42 @@ func dryRun(fsys fs.FS, targets []string, env map[string]string) (text string, p
 	if problem != "" {
 		return "", []string{problem}
 	}
-	out, problem := mk("", targets...)
-	if problem != "" {
-		problems = append(problems, problem)
+	if len(absent) > maxPresencePaths {
+		return fail("the Makefile's $(wildcard) calls name %d paths the checkout lacks (%s); the guard dry-runs every presence combination of at most %d, so it cannot cover them all", len(absent), strings.Join(absent, ", "), maxPresencePaths)
 	}
-	texts := []string{out}
-	if len(absent) > 0 {
-		for _, p := range absent {
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				return fail("%v", err)
-			}
-			if err := os.WriteFile(p, nil, 0o755); err != nil {
-				return fail("%v", err)
+	// Every combination of the absent paths, the empty one (the tree as it
+	// is) first: CI's real state between steps can be any of them (sqlc
+	// installed but an optional marker absent), and each may select its own
+	// recipe. Identical texts are kept once.
+	var texts []string
+	seenText := map[string]bool{}
+	var created []string // directories the combinations created, deepest last
+	for mask := 0; mask < 1<<len(absent); mask++ {
+		var present []string
+		for k, p := range absent {
+			if mask&(1<<k) != 0 {
+				present = append(present, p)
 			}
 		}
-		out, problem := mk(" with "+strings.Join(absent, ", ")+" present", targets...)
+		ok, err := setPresence(absent, present, &created)
+		if err != nil {
+			return fail("%v", err)
+		}
+		if !ok {
+			continue // a state no checkout can be in (a path absent under one present)
+		}
+		label := ""
+		if len(present) > 0 {
+			label = " with " + strings.Join(present, ", ") + " present"
+		}
+		out, problem := mk(label, targets...)
 		if problem != "" {
 			problems = append(problems, problem)
 		}
-		texts = append(texts, out)
+		if !seenText[out] {
+			seenText[out] = true
+			texts = append(texts, out)
+		}
 	}
 	text = strings.Join(texts, "\n")
 	cmds, problem := shellCommands(text)
@@ -176,6 +195,58 @@ func dryRun(fsys fs.FS, targets []string, env map[string]string) (text string, p
 
 // wildcardMarker prefixes each wildcard argument the expansion pass prints.
 const wildcardMarker = "REPOCHECK_WILDCARD:"
+
+// maxPresencePaths bounds the presence enumeration: dryRun runs Make once for
+// every combination of the paths a $(wildcard) names that the checkout lacks,
+// 2^n runs for n paths, so at most 2^6 = 64 runs a step. A Makefile naming
+// more such paths fails closed with a message naming them, never sampled.
+const maxPresencePaths = 6
+
+// setPresence makes exactly the paths of present exist (each an empty
+// executable file, deepest first, so a path that is another's directory is
+// that directory) and the rest of absent not exist, first removing what an
+// earlier combination created (created holds the top-most path each creation
+// added). It reports false for a combination no checkout can be in: an
+// absent path that exists because a present path lies under it.
+func setPresence(absent, present []string, created *[]string) (bool, error) {
+	for _, p := range *created {
+		if err := os.RemoveAll(p); err != nil {
+			return false, err
+		}
+	}
+	*created = nil
+	order := append([]string(nil), present...)
+	sort.Slice(order, func(a, b int) bool { return len(order[a]) > len(order[b]) })
+	for _, p := range order {
+		if _, err := os.Lstat(p); err == nil {
+			continue // already there, as the directory of a deeper present path
+		}
+		top := p
+		for d := filepath.Dir(p); ; d = filepath.Dir(d) {
+			if _, err := os.Lstat(d); err == nil {
+				break
+			}
+			top = d
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return false, err
+		}
+		if err := os.WriteFile(p, nil, 0o755); err != nil {
+			return false, err
+		}
+		*created = append(*created, top)
+	}
+	want := map[string]bool{}
+	for _, p := range present {
+		want[p] = true
+	}
+	for _, p := range absent {
+		if _, err := os.Lstat(p); err == nil && !want[p] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
 
 // wildcardPaths asks Make (through mk, in the copy at work) what each
 // $(wildcard ...) of the Makefile names, and returns the paths the copy lacks,

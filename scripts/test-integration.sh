@@ -60,7 +60,7 @@ cleanup() {
   local rc=$? clean=0
   trap - EXIT INT TERM HUP
   if [ "$IT_SERVICES" = local ]; then
-    stop_local_services
+    stop_local_services || clean=1
   fi
   # SUFFIX is set just before the first container is created: with it empty no
   # container exists, and the removal (which needs TIMEOUT_BIN) is not tried.

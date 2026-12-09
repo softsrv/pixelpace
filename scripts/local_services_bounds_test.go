@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -73,16 +74,6 @@ func requireSha256sum(t *testing.T) {
 	}
 }
 
-func exeOf(t *testing.T, pid int) string {
-	t.Helper()
-	requireLinuxProc(t)
-	p, err := filepath.EvalSymlinks(fmt.Sprintf("/proc/%d/exe", pid))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
 // waitGone waits until the process has exited (Wait reaps it).
 func waitGone(c *exec.Cmd, d time.Duration) bool {
 	done := make(chan struct{})
@@ -95,102 +86,295 @@ func waitGone(c *exec.Cmd, d time.Duration) bool {
 	}
 }
 
-// Finding pg-unrecorded-during-start: a postmaster started by pg_ctl that has
-// no procs line yet (the start was interrupted by TERM, or the owner was
-// SIGKILLed, before pg_ctl returned) is still stopped, through
-// pgdata/postmaster.pid and the binary named in pg_exe; a pid there that runs
-// another binary is never signalled.
-func TestStopRunDirFindsUnrecordedPostmaster(t *testing.T) {
-	requireLinuxProc(t)
-	newRun := func(t *testing.T, base string, pid int, exe string) string {
-		t.Helper()
-		dir := filepath.Join(base, "pixelpace-it.case")
-		if err := os.MkdirAll(filepath.Join(dir, "pgdata"), 0o755); err != nil {
-			t.Fatal(err)
+// procsReferring lists this user's live processes whose command line or
+// working directory names path: what cleanup must leave none of.
+func procsReferring(t *testing.T, path string) []string {
+	t.Helper()
+	var left []string
+	dirs, _ := filepath.Glob("/proc/[0-9]*")
+	for _, d := range dirs {
+		pid, err := strconv.Atoi(filepath.Base(d))
+		if err != nil || pid == os.Getpid() || !pidAlive(pid) {
+			continue
 		}
-		if err := os.WriteFile(filepath.Join(dir, "owner"), []byte("999999 1\n"), 0o644); err != nil {
-			t.Fatal(err)
+		cmd, _ := os.ReadFile(filepath.Join(d, "cmdline"))
+		cwd, _ := os.Readlink(filepath.Join(d, "cwd"))
+		if strings.Contains(string(cmd), path) || strings.HasPrefix(cwd, path) {
+			left = append(left, fmt.Sprintf("%d cwd=%s cmd=%s", pid, cwd, strings.ReplaceAll(string(cmd), "\x00", " ")))
 		}
-		if err := os.WriteFile(filepath.Join(dir, "pg_exe"), []byte(exe+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		pidFile := fmt.Sprintf("%d\n%s\n", pid, filepath.Join(dir, "pgdata"))
-		if err := os.WriteFile(filepath.Join(dir, "pgdata", "postmaster.pid"), []byte(pidFile), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return dir
 	}
+	return left
+}
 
-	for _, entry := range []string{"stop_run_dir", "sweep_stale_runs"} {
-		t.Run(entry+" stops the postmaster with no procs line", func(t *testing.T) {
-			base := t.TempDir()
-			pm := startSleep(t)
-			dir := newRun(t, base, pm.Process.Pid, exeOf(t, pm.Process.Pid))
-			script := `stop_run_dir "$DIR"`
-			if entry == "sweep_stale_runs" {
-				script = `sweep_stale_runs`
+// killReferring SIGKILLs whatever still refers to path when a test ends, so a
+// failing case leaves nothing behind.
+func killReferring(t *testing.T, path string) {
+	t.Cleanup(func() {
+		for _, l := range procsReferring(t, path) {
+			if pid, err := strconv.Atoi(strings.Fields(l)[0]); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
 			}
-			r := runBash(t, script, "DIR="+dir, "TMPDIR="+base)
-			if r.exit != 0 {
-				t.Fatalf("exit = %d, stderr: %s", r.exit, r.stderr)
-			}
-			if !waitGone(pm, 10*time.Second) {
-				t.Errorf("the unrecorded postmaster %d is still running", pm.Process.Pid)
-			}
-			if _, err := os.Stat(dir); err == nil {
-				t.Error("the run directory was not removed")
-			}
-		})
-	}
-
-	t.Run("a pid file naming another binary is never signalled", func(t *testing.T) {
-		base := t.TempDir()
-		other := startSleep(t)
-		dir := newRun(t, base, other.Process.Pid, "/opt/not/the/bin/postgres")
-		r := runBash(t, `stop_run_dir "$DIR"`, "DIR="+dir)
-		if r.exit != 0 {
-			t.Fatalf("exit = %d, stderr: %s", r.exit, r.stderr)
-		}
-		if !pidAlive(other.Process.Pid) {
-			t.Error("a process whose binary is not the recorded postgres was signalled")
-		}
-	})
-
-	t.Run("pg_exe is written before pg_ctl runs", func(t *testing.T) {
-		b, err := os.ReadFile(libName)
-		if err != nil {
-			t.Fatal(err)
-		}
-		src := string(b)
-		w, s := strings.Index(src, `>"$dir/pg_exe"`), strings.Index(src, `"$LS_PG_HOME/bin/pg_ctl" -D`)
-		if w < 0 || s < 0 || w > s {
-			t.Errorf("pg_exe must be written before pg_ctl starts the postmaster (write at %d, pg_ctl at %d)", w, s)
 		}
 	})
 }
 
-// Finding valkey-recorded-before-exec: the recorded binary is the one the
-// caller executed, never what /proc/PID/exe reads at the time (a child forked
-// by & that has not reached exec reads as bash).
-func TestRecordProcRecordsTheExecutedBinary(t *testing.T) {
-	dir := t.TempDir()
-	target := writeExe(t, dir, "valkey-server", "exit 0\n")
-	link := filepath.Join(dir, "link-to-server")
-	if err := os.Symlink(target, link); err != nil {
+// startIn starts name args with its working directory at dir.
+func startIn(t *testing.T, dir, name string, args ...string) *exec.Cmd {
+	t.Helper()
+	c := exec.Command(name, args...)
+	c.Dir = dir
+	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
-	// $$ is a bash, the state of a child that has not exec'd yet.
-	r := runBash(t, `record_proc "$D" "$$" "$EXE"; echo "$$"`, "D="+dir, "EXE="+link)
+	t.Cleanup(func() { _ = c.Process.Kill(); _, _ = c.Process.Wait() })
+	return c
+}
+
+// Findings pg-unrecorded-during-start and valkey-recorded-before-exec, the
+// class: cleanup finds a run's processes by the run directory each carries
+// from its launch (working directory, or an argument naming it), with no pid
+// recorded anywhere. Every form a launched process can be in is stopped,
+// whatever signal it ignores; an unrelated process is never signalled; the
+// directory goes only once nothing refers to it, and a spent bound fails by
+// name.
+func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
+	requireLinuxProc(t)
+	base := t.TempDir()
+	dir := filepath.Join(base, "pixelpace-it.case")
+	if err := os.MkdirAll(filepath.Join(dir, "pgdata"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	killReferring(t, dir)
+	forms := map[string]*exec.Cmd{
+		// A child forked by the launch that has not reached exec yet.
+		"standing in the run directory": startIn(t, dir, "sleep", "120"),
+		// A postmaster's children: their cwd is pgdata, their title rewritten.
+		"standing in a subdirectory": startIn(t, filepath.Join(dir, "pgdata"), "sleep", "120"),
+		// Valkey started under a name inside the run directory.
+		"naming the run in its arguments": startIn(t, base, "bash", "-c", `exec -a "$0" sleep 120`, dir+"/valkey-server"),
+		// A process that ignores TERM is KILLed by a later round.
+		"ignoring TERM": startIn(t, dir, "bash", "-c", `trap "" TERM; while :; do sleep 0.2; done`),
+	}
+	// Another directory whose name only starts with the run's.
+	unrelated := startIn(t, base, "bash", "-c", `exec -a "$0" sleep 120`, dir+"x/valkey-server")
+	time.Sleep(300 * time.Millisecond) // let each exec
+
+	r := runBash(t, `stop_run_dir "$DIR"`, "DIR="+dir)
 	if r.exit != 0 {
 		t.Fatalf("exit = %d, stderr: %s", r.exit, r.stderr)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "procs"))
-	if err != nil {
+	for name, c := range forms {
+		if !waitGone(c, 10*time.Second) {
+			t.Errorf("%s: pid %d still runs after stop_run_dir", name, c.Process.Pid)
+		}
+	}
+	if left := procsReferring(t, dir+"/"); len(left) != 0 {
+		t.Errorf("processes still refer to the run: %v", left)
+	}
+	if _, err := os.Stat(dir); err == nil {
+		t.Error("the run directory was not removed")
+	}
+	if !pidAlive(unrelated.Process.Pid) {
+		t.Error("a process that does not refer to the run was signalled")
+	}
+
+	t.Run("a spent bound fails by name and keeps the directory", func(t *testing.T) {
+		d := filepath.Join(t.TempDir(), "pixelpace-it.stuck")
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		killReferring(t, d)
+		stuck := startIn(t, d, "bash", "-c", `trap "" TERM; while :; do sleep 0.2; done`)
+		time.Sleep(200 * time.Millisecond)
+		r := runBash(t, `STOP_RUN_DIR_ROUNDS=1; stop_run_dir "$DIR"`, "DIR="+d)
+		if r.exit == 0 {
+			t.Fatal("stop_run_dir returned 0 with a process still in the run")
+		}
+		if !strings.Contains(r.stderr, d) || !strings.Contains(r.stderr, "within 1 rounds") {
+			t.Errorf("the error must name the directory and the bound: %q", r.stderr)
+		}
+		if _, err := os.Stat(d); err != nil {
+			t.Error("the directory was removed while a process still referred to it")
+		}
+		if !pidAlive(stuck.Process.Pid) {
+			t.Error("the stand-in died; the case proves nothing")
+		}
+	})
+}
+
+// slowCache builds a cache of the real pinned archives and extracted trees in
+// which one launcher (bin/pg_ctl or bin/valkey-server) touches MARK and waits
+// a second before it execs the real binary: the window between a service's
+// launch and its exec that an interrupt can land in.
+func slowCache(t *testing.T, slow, mark string) string {
+	t.Helper()
+	warmCache(t)
+	r := runBash(t, `c="$LOCAL_SERVICES_LIB_DIR/../.local/cache"; extract_archives "$c" || exit 1
+c="$(cd "$c" && pwd)"
+echo "$c/embedded-postgres-${PG_VERSION}.jar"
+echo "$c/valkey-${VALKEY_VERSION}-noble-x86_64.tar.gz"
+echo "$LS_PG_HOME"
+echo "$LS_VALKEY_HOME"`, "TMPDIR="+t.TempDir())
+	if r.exit != 0 {
+		t.Fatalf("extracting the pinned archives failed: %s", r.stderr)
+	}
+	p := strings.Split(strings.TrimSpace(r.stdout), "\n")
+	if len(p) != 4 {
+		t.Fatalf("unexpected output: %q", r.stdout)
+	}
+	cache := t.TempDir()
+	for _, f := range p[:2] {
+		if err := os.Symlink(f, filepath.Join(cache, filepath.Base(f))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, home := range p[2:] {
+		bin := filepath.Join(cache, filepath.Base(home), "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(filepath.Join(home, "bin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			real := filepath.Join(home, "bin", e.Name())
+			if e.Name() == slow {
+				writeExe(t, bin, e.Name(), fmt.Sprintf("touch %q\nsleep 1\nexec %q \"$@\"\n", mark, real))
+				continue
+			}
+			if err := os.Symlink(real, filepath.Join(bin, e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// pg_ctl finds postgres next to itself, so the Postgres tree's other
+		// directories are linked too.
+		others, _ := os.ReadDir(home)
+		for _, e := range others {
+			if e.Name() != "bin" {
+				_ = os.Symlink(filepath.Join(home, e.Name()), filepath.Join(cache, filepath.Base(home), e.Name()))
+			}
+		}
+	}
+	return cache
+}
+
+// startOwner runs the wrapper with the given cache and returns once MARK
+// exists: the launch under test has begun and has not exec'd yet.
+func startOwner(t *testing.T, tmp, cache, mark string) *wrapper {
+	t.Helper()
+	w := &wrapper{t: t, done: make(chan struct{})}
+	var errb strings.Builder
+	w.cmd = exec.Command("bash", "-c", `source "$LIB"; `+wrapperScript)
+	w.cmd.Env = libEnv("LIB="+libPath(t), "TMPDIR="+tmp, "ENDING=wait", "LOCAL_SERVICES_CACHE="+cache)
+	w.cmd.Stderr = &errb
+	if err := w.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	want := strings.TrimSpace(r.stdout) + "\t" + target + "\n"
-	if string(b) != want {
-		t.Errorf("procs = %q, want %q (the canonical executed binary, not the forked shell)", string(b), want)
+	go func() { _ = w.cmd.Wait(); close(w.done) }()
+	t.Cleanup(func() {
+		_ = w.cmd.Process.Kill()
+		<-w.done
+	})
+	deadline := time.Now().Add(120 * time.Second)
+	for {
+		if _, err := os.Stat(mark); err == nil {
+			return w
+		}
+		select {
+		case <-w.done:
+			t.Fatalf("the wrapper ended before the launch under test began: %s", errb.String())
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the launch under test did not begin in time")
+		}
+	}
+}
+
+// Finding pg-unrecorded-during-start, against the real Postgres: the owner is
+// SIGKILLed while pg_ctl is starting the postmaster (no trap runs). The next
+// sweep, run while the start is still before exec or once the postmaster
+// runs on its own, leaves no process that refers to the run and removes it.
+func TestSweepAfterOwnerKilledDuringPgCtlStart(t *testing.T) {
+	requireServiceHost(t)
+	requireLinuxProc(t)
+	for _, when := range []string{"before the postmaster exists", "once the postmaster runs"} {
+		t.Run(when, func(t *testing.T) {
+			tmp := t.TempDir()
+			killReferring(t, tmp+"/")
+			mark := filepath.Join(t.TempDir(), "launched")
+			cache := slowCache(t, "pg_ctl", mark)
+			w := startOwner(t, tmp, cache, mark)
+			if err := w.cmd.Process.Signal(syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			<-w.done
+			if when == "once the postmaster runs" {
+				deadline := time.Now().Add(60 * time.Second)
+				for !postmasterIn(t, tmp) {
+					if time.Now().After(deadline) {
+						t.Fatalf("pg_ctl did not go on to start a postmaster; the case proves nothing: %v", procsReferring(t, tmp+"/"))
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+			r := runBash(t, `sweep_stale_runs`, "TMPDIR="+tmp)
+			if r.exit != 0 {
+				t.Fatalf("sweep exit = %d, stderr: %s", r.exit, r.stderr)
+			}
+			// Past the launcher's delay: a missed launch would have exec'd now.
+			time.Sleep(2 * time.Second)
+			if left := procsReferring(t, tmp+"/"); len(left) != 0 {
+				t.Errorf("processes of the killed run survived the sweep: %v", left)
+			}
+			if postmasterIn(t, tmp) {
+				t.Error("a postmaster of the killed run is still running")
+			}
+			if runs, _ := filepath.Glob(filepath.Join(tmp, "pixelpace-it.*")); len(runs) != 0 {
+				t.Errorf("run directories left: %v", runs)
+			}
+		})
+	}
+}
+
+// postmasterIn reports whether a postgres process names a directory under tmp.
+func postmasterIn(t *testing.T, tmp string) bool {
+	t.Helper()
+	for _, l := range procsReferring(t, tmp+"/") {
+		if strings.Contains(l, "/bin/postgres ") || strings.Contains(l, "postgres -D") {
+			return true
+		}
+	}
+	return false
+}
+
+// Finding valkey-recorded-before-exec, against the real Valkey: the owner is
+// TERMed after Valkey's launch forked and before it exec'd. The owner's trap
+// stops everything of the run; no Valkey comes up afterwards.
+func TestOwnerTermedBetweenValkeyForkAndExec(t *testing.T) {
+	requireServiceHost(t)
+	requireLinuxProc(t)
+	tmp := t.TempDir()
+	killReferring(t, tmp+"/")
+	mark := filepath.Join(t.TempDir(), "launched")
+	cache := slowCache(t, "valkey-server", mark)
+	w := startOwner(t, tmp, cache, mark)
+	if err := w.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w.done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the owner did not end after TERM")
+	}
+	// Past the launcher's delay: a missed child would have exec'd Valkey now.
+	time.Sleep(2 * time.Second)
+	if left := procsReferring(t, tmp+"/"); len(left) != 0 {
+		t.Errorf("processes of the run survived the owner's cleanup: %v", left)
+	}
+	if runs, _ := filepath.Glob(filepath.Join(tmp, "pixelpace-it.*")); len(runs) != 0 {
+		t.Errorf("run directories left: %v", runs)
 	}
 }
 

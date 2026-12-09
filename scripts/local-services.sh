@@ -7,7 +7,7 @@
 #   source scripts/local-services.sh
 #   trap stop_local_services EXIT      # plus INT/TERM/HUP handlers that exit
 #   start_local_services || exit 1     # main shell, never inside $(...):
-#                                      # the recorded pids would be lost
+#                                      # the run directory would be lost
 #   # TEST_DATABASE_URL and VALKEY_ADDR are now exported.
 #
 # Supported host: linux/x86_64, non-root user (initdb refuses root), GNU
@@ -41,6 +41,9 @@ LOCAL_SERVICES_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The directory of the current run; set by start_local_services, read by
 # stop_local_services.
 LOCAL_SERVICES_RUN_DIR=""
+# The caller's working directory, saved while start_local_services stands in
+# the run directory to launch a service.
+LOCAL_SERVICES_CALLER_PWD=""
 
 # --- download -----------------------------------------------------------------
 
@@ -128,11 +131,6 @@ pid_starttime() {
   awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null
 }
 
-# pid_exe PID: canonical path of the running binary, empty when unknown.
-pid_exe() {
-  readlink -f "/proc/$1/exe" 2>/dev/null || true
-}
-
 # free_port: a random loopback port nothing accepts connections on now.
 free_port() {
   local port i
@@ -147,65 +145,117 @@ free_port() {
   return 1
 }
 
-# stop_run_dir DIR: stop every process recorded in DIR/procs whose binary is
-# still the one recorded for it, then remove DIR. A recorded pid whose
-# /proc/<pid>/exe differs (the pid was reused) is never signalled.
-stop_run_dir() {
-  local dir="$1" pid exe sig i alive
-  local -a pids=()
-  if [ -f "$dir/procs" ]; then
-    while IFS=$'\t' read -r pid exe; do
-      [ -n "$pid" ] || continue
-      if pid_alive "$pid" && [ "$(pid_exe "$pid")" = "$exe" ]; then
-        pids+=("$pid")
-      fi
-    done <"$dir/procs"
-  fi
-  # A postmaster whose start was interrupted (pg_ctl had not returned, so
-  # procs has no line for it) is found through its own lock file, and stopped
-  # only when it runs the binary written to DIR/pg_exe before pg_ctl ran.
-  if [ -f "$dir/pg_exe" ] && [ -f "$dir/pgdata/postmaster.pid" ]; then
-    read -r exe <"$dir/pg_exe" || true
-    pid="$(head -n 1 "$dir/pgdata/postmaster.pid" 2>/dev/null)"
-    if [ -n "$pid" ] && [ -n "$exe" ] && pid_alive "$pid" && [ "$(pid_exe "$pid")" = "$exe" ]; then
-      case " ${pids[*]-} " in
-        *" $pid "*) ;;
-        *) pids+=("$pid") ;;
-      esac
-    fi
-  fi
-  # Fast shutdown for Postgres, termination for Valkey; both exit promptly.
-  for pid in ${pids[@]+"${pids[@]}"}; do
-    exe="$(pid_exe "$pid")"
-    case "$exe" in
-      */bin/postgres) sig=INT ;;
-      *) sig=TERM ;;
+# run_dir_pids DIR: the pids, one per line, of this user's live processes that
+# refer to the run directory DIR: an argument naming DIR or a path under it
+# (/proc/<pid>/cmdline), or a working directory at or under it, deleted or not
+# (/proc/<pid>/cwd). The calling shell is left out. No pid is recorded
+# anywhere: every service of a run carries DIR from the moment it launches
+# (each is launched from a subshell that first changes into DIR, and the
+# exec'd program names DIR in its arguments), so an interrupted start leaves
+# nothing this scan cannot see.
+run_dir_pids() {
+  local dir="$1" real p pid link arg hit
+  local -A cwd_of=()
+  local -a args
+  # The kernel shows a working directory with symlinks resolved.
+  real="$(cd "$dir" 2>/dev/null && pwd -P)" || real="$dir"
+  while IFS=$'\t' read -r p link; do
+    cwd_of["${p#/proc/}"]="$link"
+  done < <(find /proc -mindepth 2 -maxdepth 2 -name cwd -user "$(id -u)" -printf '%h\t%l\n' 2>/dev/null)
+  for p in /proc/[0-9]*; do
+    pid="${p#/proc/}"
+    [ "$pid" != "$$" ] && [ "$pid" != "$BASHPID" ] || continue
+    [ -O "$p" ] || continue
+    hit=0
+    case "${cwd_of[$pid]-}" in
+      "$dir" | "$dir"/* | "$dir (deleted)" | "$real" | "$real"/* | "$real (deleted)") hit=1 ;;
     esac
-    kill "-$sig" "$pid" 2>/dev/null || true
-  done
-  for i in $(seq 1 100); do
-    alive=0
-    for pid in ${pids[@]+"${pids[@]}"}; do
-      if pid_alive "$pid"; then alive=1; fi
-    done
-    [ "$alive" -eq 0 ] && break
-    sleep 0.1
-  done
-  for pid in ${pids[@]+"${pids[@]}"}; do
-    if pid_alive "$pid"; then
-      kill -KILL "$pid" 2>/dev/null || true
+    if [ "$hit" -eq 0 ]; then
+      args=()
+      mapfile -d '' args 2>/dev/null <"$p/cmdline" || continue
+      for arg in ${args[@]+"${args[@]}"}; do
+        case "$arg" in
+          "$dir" | *"$dir"/*)
+            hit=1
+            break
+            ;;
+        esac
+      done
+    fi
+    if [ "$hit" -eq 1 ] && pid_alive "$pid"; then
+      echo "$pid"
     fi
   done
-  # Reap children of this shell so a zombie does not read as alive.
-  for pid in ${pids[@]+"${pids[@]}"}; do
-    for i in $(seq 1 50); do
-      pid_alive "$pid" || break
+}
+
+# STOP_RUN_DIR_ROUNDS: how many scans stop_run_dir makes before it gives up.
+STOP_RUN_DIR_ROUNDS=6
+
+# stop_run_dir DIR: stop every process that refers to DIR (run_dir_pids),
+# then remove DIR, then scan again; repeat until a scan finds none, within
+# STOP_RUN_DIR_ROUNDS rounds. The first round asks politely (INT, a fast
+# shutdown, to a postmaster; TERM to anything that is not a postmaster's
+# child, which its postmaster stops) and waits up to 10s; later rounds KILL
+# and wait up to 10s for the processes to go.
+# DIR is removed only once no process refers to it. Returns 1, naming DIR and
+# the pids left, when the rounds are spent.
+stop_run_dir() {
+  local dir="$1" round pid ppid comm pcomm i alive
+  local -a pids signalled
+  # This shell may have been interrupted while it stood in DIR to launch a
+  # service; step out so nothing it forks from here on refers to DIR.
+  case "$PWD" in
+    "$dir" | "$dir"/*) cd "${LOCAL_SERVICES_CALLER_PWD:-/}" 2>/dev/null || cd / ;;
+  esac
+  for ((round = 1; round <= STOP_RUN_DIR_ROUNDS; round++)); do
+    mapfile -t pids < <(run_dir_pids "$dir")
+    if [ "${#pids[@]}" -eq 0 ]; then
+      if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+        return 0
+      fi
+      # Remove, then scan once more: a launch that raced this scan now finds
+      # its directory gone and fails, or is found by the next scan.
+      rm -rf "$dir"
+      continue
+    fi
+    signalled=()
+    for pid in "${pids[@]}"; do
+      if [ "$round" -gt 1 ]; then
+        kill -KILL "$pid" 2>/dev/null || true
+        signalled+=("$pid")
+        continue
+      fi
+      comm="" pcomm=""
+      read -r comm 2>/dev/null <"/proc/$pid/comm" || true
+      if [ "$comm" = postgres ]; then
+        ppid="$(awk '{ sub(/^.*\) /, ""); print $2 }' "/proc/$pid/stat" 2>/dev/null)"
+        read -r pcomm 2>/dev/null <"/proc/${ppid:-0}/comm" || true
+        # A postmaster's child is stopped by its postmaster.
+        [ "$pcomm" = postgres ] && continue
+        kill -INT "$pid" 2>/dev/null || true
+      else
+        kill -TERM "$pid" 2>/dev/null || true
+      fi
+      signalled+=("$pid")
+    done
+    for i in $(seq 1 100); do
+      alive=0
+      for pid in ${signalled[@]+"${signalled[@]}"}; do
+        if pid_alive "$pid"; then
+          alive=1
+          break
+        fi
+      done
+      [ "$alive" -eq 0 ] && break
       sleep 0.1
     done
-    wait "$pid" 2>/dev/null || true
+    # Reap children of this shell so a zombie does not linger.
+    for pid in ${signalled[@]+"${signalled[@]}"}; do
+      wait "$pid" 2>/dev/null || true
+    done
   done
-  rm -rf "$dir"
-  return 0
+  echo "Error: could not stop the processes of run directory $dir within $STOP_RUN_DIR_ROUNDS rounds; still running: $(run_dir_pids "$dir" | tr '\n' ' ')" >&2
+  return 1
 }
 
 # stop_local_services: stop this run's Postgres and Valkey and remove its run
@@ -219,9 +269,11 @@ stop_local_services() {
 
 # sweep_stale_runs: stop the services of earlier runs of this user whose owner
 # shell is gone (killed with SIGKILL, so no trap ran) and remove their run
-# directories. A run whose owner shell is alive is never touched.
+# directories, finding the services by run directory (run_dir_pids). A run
+# whose owner shell is alive is never touched. Returns 1 if a stale run could
+# not be stopped.
 sweep_stale_runs() {
-  local base="${TMPDIR:-/tmp}" dir owner_pid owner_start
+  local base="${TMPDIR:-/tmp}" dir owner_pid owner_start rc=0
   for dir in "$base"/pixelpace-it.*; do
     [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || continue
     owner_pid="" owner_start=""
@@ -232,9 +284,9 @@ sweep_stale_runs() {
       [ "$(pid_starttime "$owner_pid")" = "$owner_start" ]; then
       continue
     fi
-    stop_run_dir "$dir"
+    stop_run_dir "$dir" || rc=1
   done
-  return 0
+  return "$rc"
 }
 
 # --- start --------------------------------------------------------------------
@@ -281,14 +333,6 @@ extract_archives() {
   return 0
 }
 
-# record_proc DIR PID EXE: note a started process and the binary it was
-# started as in DIR/procs. EXE is what the caller executed, never read back
-# from /proc/PID/exe: a child just forked by `&` may not have reached exec
-# yet and would read as the shell, which cleanup would then skip.
-record_proc() {
-  printf '%s\t%s\n' "$2" "$(readlink -f "$3")" >>"$1/procs"
-}
-
 # valkey_answers CLI PORT PID: the Valkey on loopback PORT answers INFO with
 # process_id PID. One probe waits at most VALKEY_PROBE_SECONDS, so a listener
 # that accepts and never answers fails the probe instead of hanging the start.
@@ -313,8 +357,10 @@ start_local_services() {
     return 1
   }
 
-  sweep_stale_runs
-
+  sweep_stale_runs || {
+    echo "Error: an earlier run's local services could not be stopped (see above)" >&2
+    return 1
+  }
   mkdir -p "$cache" || return 1
   cache="$(cd "$cache" && pwd)"
   fetch_verified "$PG_JAR_URL" "$cache/embedded-postgres-${PG_VERSION}.jar" "$PG_JAR_SHA256" || {
@@ -359,30 +405,33 @@ fsync = off
 synchronous_commit = off
 full_page_writes = off
 CONF
-  # Name the postmaster binary before it starts: a TERM or SIGKILL while
-  # pg_ctl waits leaves no procs line, and cleanup finds the postmaster
-  # through pgdata/postmaster.pid and this file instead (stop_run_dir).
-  readlink -f "$LS_PG_HOME/bin/postgres" >"$dir/pg_exe" || return 1
+  # Name the run directory in every service from the moment it launches: each
+  # launch forks with this shell's working directory set to the run directory
+  # (so even a child that has not reached exec carries it in
+  # /proc/<pid>/cwd), and each program names the run directory in its
+  # arguments. No pid is recorded: cleanup (stop_run_dir) finds them all by
+  # the run directory, whatever moment a start was interrupted at.
+  LOCAL_SERVICES_CALLER_PWD="$PWD"
+  cd "$dir" || return 1
   "$LS_PG_HOME/bin/pg_ctl" -D "$dir/pgdata" -o "-p $pg_port" -l "$dir/postgres.log" -w -t 60 start \
     >"$dir/pg_ctl.log" 2>&1 </dev/null || rc=$?
-  # Record the postmaster even when it is not ready, so the trap stops it.
-  if [ -f "$dir/pgdata/postmaster.pid" ]; then
-    pid="$(head -n 1 "$dir/pgdata/postmaster.pid")"
-    [ -n "$pid" ] && record_proc "$dir" "$pid" "$LS_PG_HOME/bin/postgres"
-  fi
+  cd "$LOCAL_SERVICES_CALLER_PWD" || return 1
   if [ "$rc" -ne 0 ]; then
     echo "Error: PostgreSQL did not become ready on port $pg_port within 60s:" >&2
     tail -n 20 "$dir/pg_ctl.log" "$dir/postgres.log" >&2 2>/dev/null
     return 1
   fi
 
-  # Valkey: in memory only.
+  # Valkey: in memory only. Its title is rewritten once it runs, so it is
+  # started under a name inside the run directory, and --dir (where it changes
+  # directory to) is inside it too.
   mkdir -p "$dir/valkey"
-  "$LS_VALKEY_HOME/bin/valkey-server" --port "$valkey_port" --bind 127.0.0.1 \
+  cd "$dir" || return 1
+  exec -a "$dir/valkey-server" "$LS_VALKEY_HOME/bin/valkey-server" --port "$valkey_port" --bind 127.0.0.1 \
     --save "" --appendonly no --dir "$dir/valkey" \
     >"$dir/valkey.log" 2>&1 </dev/null &
   pid=$!
-  record_proc "$dir" "$pid" "$LS_VALKEY_HOME/bin/valkey-server"
+  cd "$LOCAL_SERVICES_CALLER_PWD" || return 1
   ready=0
   for i in $(seq 1 "$attempts"); do
     sleep "$interval"

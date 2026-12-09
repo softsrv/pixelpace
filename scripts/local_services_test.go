@@ -405,18 +405,26 @@ func TestStartLocalServicesRefusesBeforeAnything(t *testing.T) {
 // is read as one.
 const wrapperScript = `
 trap stop_local_services EXIT
-trap 'kill "${SL:-0}" 2>/dev/null; exit 143' INT TERM HUP
+trap 'if [ -n "${SL:-}" ]; then kill "$SL" 2>/dev/null; fi; exit 143' INT TERM HUP
+# list_run PREFIX: each process referring to the run directory, as cleanup
+# finds them (run_dir_pids), with the binary it runs.
+list_run() {
+  local p
+  for p in $(run_dir_pids "$LOCAL_SERVICES_RUN_DIR"); do
+    printf '%s%s\t%s\n' "$1" "$p" "$(readlink -f "/proc/$p/exe" 2>/dev/null)"
+  done
+}
 start_local_services
 rc=$?
 if [ "$rc" -ne 0 ]; then
   echo "START_FAILED rc=$rc" >&2
   echo "FAILED_DIR $LOCAL_SERVICES_RUN_DIR"
-  [ -f "$LOCAL_SERVICES_RUN_DIR/procs" ] && sed 's/^/FAILED_PROC /' "$LOCAL_SERVICES_RUN_DIR/procs"
+  [ -n "$LOCAL_SERVICES_RUN_DIR" ] && list_run "FAILED_PROC "
   exit 99
 fi
 sleep 120 >/dev/null 2>&1 &
 SL=$!
-sed 's/^/PROC /' "$LOCAL_SERVICES_RUN_DIR/procs"
+list_run "PROC "
 echo "READY dir=$LOCAL_SERVICES_RUN_DIR pg=$TEST_DATABASE_URL valkey=$VALKEY_ADDR sleep=$SL"
 case "$ENDING" in
   exit0) exit 0 ;;
@@ -544,15 +552,15 @@ func startWrapper(t *testing.T, tmp, ending string, allowFail bool, extra ...str
 					w.sleepPid, _ = strconv.Atoi(v)
 				}
 			}
-			// The wrapper copies procs to stdout before READY, so the pids are
-			// read even when a case's ending removes the run directory at once.
+			// The wrapper lists the run's processes before READY, so the pids
+			// are read even when a case's ending removes the run directory.
 			for _, l := range strings.Split(out[:i], "\n") {
 				if strings.HasPrefix(l, "PROC ") {
 					w.procs = append(w.procs, parseProcs(t, strings.TrimPrefix(l, "PROC "), "")...)
 				}
 			}
 			if len(w.procs) == 0 {
-				t.Fatalf("no processes recorded in the run directory's procs; stdout:\n%s\nstderr:\n%s", out, w.stderr())
+				t.Fatalf("no processes refer to the run directory; stdout:\n%s\nstderr:\n%s", out, w.stderr())
 			}
 			return w
 		}
@@ -690,12 +698,18 @@ func waitDone(t *testing.T, w *wrapper) {
 	}
 }
 
-// assertStopped checks claim 3.4's after-state: recorded pids not alive, ports
-// refuse connections, run directory gone.
+// assertStopped checks claim 3.4's after-state: no process that referred to
+// the run (the postmaster, its children and valkey) is alive, the ports refuse
+// connections, and the run directory is gone.
 func assertStopped(t *testing.T, w *wrapper) {
 	t.Helper()
-	if len(w.procs) != 2 {
-		t.Fatalf("expected a postmaster and a valkey pid recorded, got %v", w.procs)
+	var pg, vk bool
+	for _, p := range w.procs {
+		pg = pg || strings.HasSuffix(p.exe, "/bin/postgres")
+		vk = vk || strings.HasSuffix(p.exe, "/bin/valkey-server")
+	}
+	if !pg || !vk {
+		t.Fatalf("expected a postgres and a valkey process referring to the run, got %v", w.procs)
 	}
 	for _, p := range w.procs {
 		if pidAlive(p.pid) {
@@ -839,7 +853,9 @@ func TestSweepStaleRuns(t *testing.T) {
 	live := startWrapper(t, tmp, "wait", false)
 	stale := startWrapper(t, tmp, "wait", false)
 
-	// A recorded pid whose binary does not match: an unrelated live process.
+	// A stale run directory that no process refers to, beside an unrelated
+	// live process of the same user: the sweep removes the directory and
+	// never signals the process.
 	unrelated := exec.Command("sleep", "120")
 	if err := unrelated.Start(); err != nil {
 		t.Fatal(err)
@@ -850,10 +866,6 @@ func TestSweepStaleRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(decoy, "owner"), []byte("999999 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	procs := fmt.Sprintf("%d\t/opt/not/the/valkey-server\n", unrelated.Process.Pid)
-	if err := os.WriteFile(filepath.Join(decoy, "procs"), []byte(procs), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -883,14 +895,14 @@ func TestSweepStaleRuns(t *testing.T) {
 		t.Error("the decoy run directory was not removed")
 	}
 	if !pidAlive(unrelated.Process.Pid) {
-		t.Error("a recorded pid whose binary does not match was signalled")
+		t.Error("an unrelated process that does not refer to the stale run was signalled")
 	}
 	for _, p := range live.procs {
 		if !pidAlive(p.pid) {
 			t.Errorf("live run's pid %d (%s) was stopped", p.pid, p.exe)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(live.dir, "procs")); err != nil {
+	if _, err := os.Stat(filepath.Join(live.dir, "owner")); err != nil {
 		t.Errorf("live run's directory was touched: %v", err)
 	}
 	if got := valkeyCmd(t, live.valkey, "PING"); got != "+PONG\r\n" {

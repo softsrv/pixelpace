@@ -5,17 +5,29 @@ MODULE           := github.com/softsrv/starter
 # and sqlc-check refuses any other version (it is recorded in the headers of
 # the generated files under internal/db).
 SQLC_VERSION     := v1.31.1
-# Where `make sqlc-install` puts sqlc (go install: GOBIN, else the first GOPATH
-# entry's bin). The sqlc targets run that binary when it exists, so they work
-# without GOPATH/bin on PATH (as in CI); otherwise they use `sqlc` on PATH.
-SQLC_INSTALL_DIR  = $(or $(shell go env GOBIN),$(firstword $(subst :, ,$(shell go env GOPATH)))/bin)
+# sha256 of each release tarball (GitHub's asset digests for $(SQLC_VERSION)),
+# one per OS/arch. Bump them together with SQLC_VERSION.
+SQLC_SHA256_linux_amd64  := 497ae4fcdfa64c5b0c311ffe4c2bd991e43991e82e5367792ed78bc2dca27354
+SQLC_SHA256_linux_arm64  := b7cae247740d0c51a1e657479e5b2d21e6fef428f596682a01bc55bf4ab8a23d
+SQLC_SHA256_darwin_amd64 := c5af76772e3785d21663a62697056b383f07629979b1bd25b93872e73dbd519b
+SQLC_SHA256_darwin_arm64 := 21602158c99eb1f2bae197a66abfb1941d1e9e50b23125bb193349c6b1acc71e
+SQLC_OS          ?= $(shell uname -s | tr '[:upper:]' '[:lower:]')
+SQLC_ARCH        ?= $(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+SQLC_SHA256      ?= $(SQLC_SHA256_$(SQLC_OS)_$(SQLC_ARCH))
+SQLC_DOWNLOAD_BASE ?= https://github.com/sqlc-dev/sqlc/releases/download/$(SQLC_VERSION)
+SQLC_URL         ?= $(SQLC_DOWNLOAD_BASE)/sqlc_$(SQLC_VERSION:v%=%)_$(SQLC_OS)_$(SQLC_ARCH).tar.gz
+# Where `make sqlc-install` puts sqlc: a repo-local dir (.local/ is gitignored),
+# because `go install` links a 56MB binary that fails under a small file-size
+# limit (ulimit -f). The sqlc targets run that binary when it exists, so they
+# work without it on PATH (as in CI); otherwise they use `sqlc` on PATH.
+SQLC_INSTALL_DIR ?= $(CURDIR)/.local/bin
 SQLC              = $(if $(wildcard $(SQLC_INSTALL_DIR)/sqlc),$(SQLC_INSTALL_DIR)/sqlc,sqlc)
 
 # Load .env if present (for local dev convenience)
 -include .env
 export
-# Make-only: keep the bare `export` above from running `go env` for every recipe.
-unexport SQLC_INSTALL_DIR SQLC
+# Make-only: keep the bare `export` above from running `uname` for every recipe.
+unexport SQLC_INSTALL_DIR SQLC SQLC_OS SQLC_ARCH SQLC_SHA256 SQLC_URL
 
 .PHONY: dev dev-logs dev-stop air run build test fmt lint \
         daisyui-install pixi-install tailwind tailwind-watch \
@@ -117,8 +129,37 @@ migrate-status:
 sqlc-generate:
 	$(SQLC) generate -f db/sqlc.yaml
 
+# Downloads the pinned release tarball, installs its sqlc only when the sha256
+# matches the pinned digest, and otherwise exits non-zero leaving
+# $(SQLC_INSTALL_DIR) untouched. curl's timeouts bound a dead or stalled host.
 sqlc-install:
-	go install github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)
+	@test -n "$(SQLC_SHA256)" || { \
+		echo "sqlc-install: no pinned sha256 for $(SQLC_OS)/$(SQLC_ARCH) in the Makefile" >&2; \
+		exit 1; \
+	}
+	@tmp=$$(mktemp -d) || { echo "sqlc-install: mktemp failed" >&2; exit 1; }; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	curl -fsSL --connect-timeout 20 --max-time 300 -o "$$tmp/sqlc.tar.gz" "$(SQLC_URL)" || { \
+		echo "sqlc-install: download of $(SQLC_URL) failed" >&2; \
+		exit 1; \
+	}; \
+	if command -v sha256sum >/dev/null 2>&1; then got=$$(sha256sum "$$tmp/sqlc.tar.gz"); else got=$$(shasum -a 256 "$$tmp/sqlc.tar.gz"); fi || { \
+		echo "sqlc-install: computing the sha256 failed" >&2; \
+		exit 1; \
+	}; \
+	got=$${got%% *}; \
+	if [ "$$got" != "$(SQLC_SHA256)" ]; then \
+		echo "sqlc-install: sha256 mismatch for $(SQLC_URL): got $$got, pinned $(SQLC_SHA256)" >&2; \
+		exit 1; \
+	fi; \
+	tar -xzf "$$tmp/sqlc.tar.gz" -C "$$tmp" sqlc || { echo "sqlc-install: no sqlc in the tarball" >&2; exit 1; }; \
+	mkdir -p "$(SQLC_INSTALL_DIR)" && \
+	install -m 755 "$$tmp/sqlc" "$(SQLC_INSTALL_DIR)/.sqlc.$$$$" && \
+	mv -f "$(SQLC_INSTALL_DIR)/.sqlc.$$$$" "$(SQLC_INSTALL_DIR)/sqlc" || { \
+		echo "sqlc-install: installing into $(SQLC_INSTALL_DIR) failed" >&2; \
+		exit 1; \
+	}; \
+	echo "sqlc $(SQLC_VERSION) installed to $(SQLC_INSTALL_DIR)/sqlc"
 
 # Fails when sqlc is missing or not $(SQLC_VERSION), when git fails, or when
 # regenerating changes or adds any file under internal/db.

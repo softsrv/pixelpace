@@ -138,7 +138,7 @@ func TestIntegrationScriptLocalServices(t *testing.T) {
 		}
 		return
 	}
-	warmCache(t) // serial download; a download failure skips
+	requireServiceHost(t)
 
 	cases := []struct {
 		name string
@@ -149,9 +149,21 @@ func TestIntegrationScriptLocalServices(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := runLocalScript(t, c.env, true, "-run", "TestMigration000020ReversibleIntegration")
+			// A fresh, empty, isolated cache: the script itself must download
+			// and verify both pinned archives; nothing is prewarmed.
+			cache := filepath.Join(t.TempDir(), "cache")
+			env := append(append([]string{}, c.env...), "LOCAL_SERVICES_CACHE="+cache)
+			r := runLocalScript(t, env, true, "-run", "TestMigration000020ReversibleIntegration")
+			if r.exit == 3 && strings.Contains(r.stderr, "download failed:") {
+				downloadFailed(t, r.stderr)
+			}
 			if r.exit != 0 {
 				t.Fatalf("exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", r.exit, r.stdout, r.stderr)
+			}
+			for _, name := range []string{"embedded-postgres-17.6.0.jar", "valkey-8.1.4-noble-x86_64.tar.gz"} {
+				if _, err := os.Stat(filepath.Join(cache, name)); err != nil {
+					t.Errorf("the script did not fetch %s into the empty cache: %v", name, err)
+				}
 			}
 			if !strings.Contains(r.stdout, "--- PASS: TestMigration000020ReversibleIntegration") {
 				t.Errorf("the filtered test did not pass:\n%s", r.stdout)

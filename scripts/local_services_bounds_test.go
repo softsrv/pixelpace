@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,8 +41,41 @@ func startSleep(t *testing.T) *exec.Cmd {
 	return c
 }
 
+// requireLinuxProc skips a test that reads /proc/<pid> (directly or through
+// the library's pid helpers) on a host that has none, e.g. stock macOS. On
+// the Linux CI runner it never skips.
+func requireLinuxProc(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skipf("needs Linux /proc; this host is %s", runtime.GOOS)
+	}
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skipf("needs /proc/<pid>/stat, absent here: %v", err)
+	}
+}
+
+// requireGNUTimeout skips a test that runs the library's bounded Valkey probe
+// on a host without GNU timeout (stock macOS); local mode itself refuses such
+// a host by name.
+func requireGNUTimeout(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("timeout"); err != nil {
+		t.Skip("needs GNU timeout on PATH (local services refuse a host without it)")
+	}
+}
+
+// requireSha256sum skips a test of fetch_verified on a host without GNU
+// sha256sum (stock macOS ships only shasum); local mode supports linux only.
+func requireSha256sum(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		t.Skip("needs sha256sum on PATH (fetch_verified checks digests with it)")
+	}
+}
+
 func exeOf(t *testing.T, pid int) string {
 	t.Helper()
+	requireLinuxProc(t)
 	p, err := filepath.EvalSymlinks(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {
 		t.Fatal(err)
@@ -67,6 +101,7 @@ func waitGone(c *exec.Cmd, d time.Duration) bool {
 // pgdata/postmaster.pid and the binary named in pg_exe; a pid there that runs
 // another binary is never signalled.
 func TestStopRunDirFindsUnrecordedPostmaster(t *testing.T) {
+	requireLinuxProc(t)
 	newRun := func(t *testing.T, base string, pid int, exe string) string {
 		t.Helper()
 		dir := filepath.Join(base, "pixelpace-it.case")
@@ -162,6 +197,7 @@ func TestRecordProcRecordsTheExecutedBinary(t *testing.T) {
 // Finding valkey-probe-without-deadline: a listener that accepts and never
 // answers INFO fails one probe within VALKEY_PROBE_SECONDS instead of hanging.
 func TestValkeyAnswersIsBounded(t *testing.T) {
+	requireGNUTimeout(t)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +260,7 @@ exec cat <&3
 // LOCAL_SERVICES_DOWNLOAD_DEADLINE; it ends as a named download failure
 // (exit 3) leaving no file.
 func TestFetchVerifiedDeadline(t *testing.T) {
+	requireSha256sum(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "60")
 		w.WriteHeader(http.StatusServiceUnavailable)

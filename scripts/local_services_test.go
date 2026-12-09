@@ -97,6 +97,7 @@ func partials(t *testing.T, dest string) []string {
 
 // Claim 3.2: fetch_verified.
 func TestFetchVerified(t *testing.T) {
+	requireSha256sum(t)
 	good := []byte("the pinned archive bytes")
 	want := sha(good)
 

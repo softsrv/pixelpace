@@ -144,6 +144,12 @@ For local development, `make dev` brings up the compose stack in `compose.yaml`;
 - bcrypt cost factor 12; passwords capped at 72 bytes (bcrypt's input limit) in `users.ValidatePassword`.
 - UUIDv7 via `github.com/google/uuid`.
 
+## Deploy and consumers
+
+On pushes to `main` that pass CI, GitHub Actions publishes `trriplejay/pixelpace` to Docker Hub with `latest` and `sha-<short>` tags. To self-host, use [`deploy/docker-compose.yml`](deploy/docker-compose.yml), which runs that image. Follow the [Docker Compose instructions in the README](README.md#running-with-docker-compose) for setup.
+
+PixelPace retains `github.com/softsrv/starter` as its historical Go module path.
+
 ## Agent skills
 
 ### Issue tracker

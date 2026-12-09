@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -65,6 +66,106 @@ func (r envRun) stoodIn(t *testing.T) string {
 	return strings.TrimSpace(string(b))
 }
 
+// scriptConfigVars is every variable scripts/test-integration.sh or
+// scripts/without-docker.sh reads as configuration, plus the ones runScript
+// sets itself. The caller's values of these never reach the script under test
+// (a `MIGRATION_TIMEOUT=7 make test-integration-env` run reaches this test
+// through the nested go test), so a case sees only the defaults and its own
+// entries. TestScriptConfigVarsComplete keeps the list in step with the script.
+var scriptConfigVars = map[string]bool{
+	"IT_SERVICES":           true,
+	"TEST_DATABASE_URL":     true,
+	"VALKEY_ADDR":           true,
+	"MIGRATION_TIMEOUT":     true,
+	"IT_TIMEOUT":            true,
+	"PULL_TIMEOUT":          true,
+	"DOCKER_TIMEOUT":        true,
+	"PROBE_TIMEOUT":         true,
+	"READY_ATTEMPTS":        true,
+	"READY_INTERVAL":        true,
+	"DOCKER_HOST":           true,
+	"WITHOUT_DOCKER_MARKER": true,
+	"FAKE_GO_DIR":           true,
+	"PATH":                  true,
+}
+
+// isolatedEnv drops every scriptConfigVars entry from environ.
+func isolatedEnv(environ []string) []string {
+	var base []string
+	for _, kv := range environ {
+		if scriptConfigVars[strings.SplitN(kv, "=", 2)[0]] {
+			continue
+		}
+		base = append(base, kv)
+	}
+	return base
+}
+
+// configReadPattern matches a script's read of a variable with a default
+// (${NAME-x} or ${NAME:-x}), the shape a configuration knob takes.
+var configReadPattern = regexp.MustCompile(`\$\{([A-Z_][A-Z0-9_]*):?-`)
+
+// The class: a variable the script reads as configuration but runScript
+// inherits from the caller would let outer configuration override the
+// defaults a case tests. Every defaulted read must be stripped.
+func TestScriptConfigVarsComplete(t *testing.T) {
+	seen := 0
+	for _, f := range []string{"test-integration.sh", "without-docker.sh"} {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range configReadPattern.FindAllStringSubmatch(string(b), -1) {
+			seen++
+			if !scriptConfigVars[m[1]] {
+				t.Errorf("%s reads %s with a default, but runScript would inherit the caller's value: add it to scriptConfigVars", f, m[1])
+			}
+		}
+	}
+	if seen == 0 {
+		t.Fatal("found no defaulted variable reads; the pattern no longer matches the scripts")
+	}
+}
+
+// The defaults hold even when the test process itself carries nondefault
+// values of the script's configuration (as a `MIGRATION_TIMEOUT=7 make
+// test-integration-env` run gives the nested go test).
+func TestIntegrationScriptIgnoresCallerConfig(t *testing.T) {
+	t.Setenv("MIGRATION_TIMEOUT", "7")
+	t.Setenv("IT_TIMEOUT", "3s")
+	t.Setenv("IT_SERVICES", "bogus")
+	t.Setenv("TEST_DATABASE_URL", "postgres://leaked:leaked@leaked:1/leaked")
+	t.Setenv("VALKEY_ADDR", "leaked:1")
+
+	const (
+		url    = "postgres://u:p@db.example:6543/custom_db?sslmode=disable"
+		valkey = "cache.example:7777"
+	)
+	r := runScript(t, []string{"IT_SERVICES=env", "TEST_DATABASE_URL=" + url, "VALKEY_ADDR=" + valkey})
+	if r.exit != 0 {
+		t.Fatalf("exit = %d, want 0\nstderr:\n%s", r.exit, r.stderr)
+	}
+	calls := r.read(t, "calls")
+	if !strings.Contains(calls, "run ./cmd/migrate-test -timeout 120s") {
+		t.Errorf("the caller's MIGRATION_TIMEOUT=7 leaked in; want the default -timeout 120s; go calls:\n%s", calls)
+	}
+	if !strings.Contains(calls, "-timeout 15m ") {
+		t.Errorf("the caller's IT_TIMEOUT leaked in; want the default -timeout 15m; go calls:\n%s", calls)
+	}
+	if got := r.read(t, "test.url"); got != url {
+		t.Errorf("test.url = %q, want the case's %q", got, url)
+	}
+	if got := r.read(t, "test.valkey"); got != valkey {
+		t.Errorf("test.valkey = %q, want the case's %q", got, valkey)
+	}
+
+	// A variable the case leaves out stays unset, whatever the caller had.
+	r = runScript(t, []string{"IT_SERVICES=env", "VALKEY_ADDR=" + valkey})
+	if r.exit == 0 || !strings.Contains(r.stderr, "TEST_DATABASE_URL") {
+		t.Errorf("the caller's TEST_DATABASE_URL leaked in: exit = %d\nstderr:\n%s", r.exit, r.stderr)
+	}
+}
+
 // runScript runs scripts/test-integration.sh through scripts/without-docker.sh
 // (failing docker, psql, timeout and gtimeout first on PATH, DOCKER_HOST at a
 // missing socket) with a fake go ahead of the real one. env replaces the
@@ -79,16 +180,7 @@ func runScript(t *testing.T, env []string) envRun {
 
 	cmd := exec.Command("bash", "scripts/without-docker.sh", "bash", "scripts/test-integration.sh")
 	cmd.Dir = ".."
-	var base []string
-	for _, kv := range os.Environ() {
-		name := strings.SplitN(kv, "=", 2)[0]
-		switch name {
-		case "IT_SERVICES", "TEST_DATABASE_URL", "VALKEY_ADDR", "DOCKER_HOST", "PATH":
-			continue
-		}
-		base = append(base, kv)
-	}
-	cmd.Env = append(base,
+	cmd.Env = append(isolatedEnv(os.Environ()),
 		"PATH="+fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"FAKE_GO_DIR="+fakeDir,
 		"WITHOUT_DOCKER_MARKER="+marker,

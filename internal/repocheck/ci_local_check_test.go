@@ -21,6 +21,29 @@ type config struct {
 	workflow, makefile, jobID string
 	jobKeys, stepKeys         map[string]bool
 	goCommands                map[string]bool
+	// uses is the closed allowlist of actions (claim 4.4).
+	uses map[string]useEntry
+}
+
+// useEntry is one allowed action: the make target that is its local form
+// ("" when the runner needs none), and why a drift between the two is
+// accepted ("" when there is none to accept).
+type useEntry struct {
+	local, exclusion string
+}
+
+// usesAllowlist is the closed set of actions job `ci` may use. checkout and
+// setup-go need no local form: the runner already has the source tree and Go.
+// golangci-lint-action runs as `make lint`; the two are deliberately not
+// version-locked (CI pins v2.14.0, `make lint` runs whichever golangci-lint
+// is installed), an accepted drift, written here so it is a decision.
+var usesAllowlist = map[string]useEntry{
+	"actions/checkout": {},
+	"actions/setup-go": {},
+	"golangci/golangci-lint-action": {
+		local:     "lint",
+		exclusion: "CI pins golangci-lint v2.14.0 while `make lint` is unpinned; the drift is accepted and tracked as its own finding",
+	},
 }
 
 func set(words ...string) map[string]bool {
@@ -44,6 +67,7 @@ func realConfig() config {
 		// The only go commands a step may run: they need no Makefile target
 		// and no service.
 		goCommands: set("go test ./..."),
+		uses:       usesAllowlist,
 	}
 }
 
@@ -106,6 +130,37 @@ func checkSteps(j *job, mk *makefile, cfg config) (targets map[int]string, viola
 	return targets, violations
 }
 
+// checkUses checks every `uses:` action of the job against the closed
+// allowlist: an action outside it is a violation, so is an entry whose local
+// make target is missing from the Makefile, and so is an entry no step uses
+// (a stale allowance would otherwise stay as a silent exception).
+func checkUses(j *job, mk *makefile, cfg config) []string {
+	var out []string
+	used := map[string]bool{}
+	for _, s := range j.steps {
+		if s.uses == "" {
+			continue
+		}
+		name, _, _ := strings.Cut(s.uses, "@")
+		if _, ok := cfg.uses[name]; !ok {
+			out = append(out, fmt.Sprintf("step %d (%s) uses %q, which is not in the allowlist of actions that have a local form", s.index, s.name, s.uses))
+			continue
+		}
+		used[name] = true
+	}
+	for name, e := range cfg.uses {
+		if e.local != "" {
+			if _, ok := mk.targets[e.local]; !ok {
+				out = append(out, fmt.Sprintf("allowlisted action %q has the local form `make %s`, but the Makefile has no target %q", name, e.local, e.local))
+			}
+		}
+		if !used[name] {
+			out = append(out, fmt.Sprintf("allowlist entry %q is used by no step of job %q; remove it", name, cfg.jobID))
+		}
+	}
+	return out
+}
+
 func containsKey(keys []string, k string) bool {
 	for _, x := range keys {
 		if x == k {
@@ -134,6 +189,7 @@ func checkRepo(fsys fs.FS, cfg config) []string {
 	}
 	_, v := checkSteps(j, mk, cfg)
 	out = append(out, v...)
+	out = append(out, checkUses(j, mk, cfg)...)
 	sort.Strings(out)
 	return out
 }

@@ -166,3 +166,53 @@ func TestParseWorkflowReadsTheRealShapes(t *testing.T) {
 		t.Fatalf("services misread: %v", j.services)
 	}
 }
+
+func usesViolations(t *testing.T, steps string, cfg config) []string {
+	t.Helper()
+	j, err := parseWorkflow(fixtureHeader+"    steps:\n"+steps, "ci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return checkUses(j, parseMakefile(fixtureMakefile), cfg)
+}
+
+const allUsesSteps = `      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+      - uses: golangci/golangci-lint-action@v8
+`
+
+// Claim 4.4.
+func TestCheckUsesIsAClosedAllowlist(t *testing.T) {
+	wantClean(t, usesViolations(t, allUsesSteps, fixtureConfig()))
+
+	wantViolation(t, usesViolations(t, allUsesSteps+"      - uses: docker/setup-buildx-action@v3\n", fixtureConfig()),
+		"docker/setup-buildx-action@v3")
+	// A look-alike owner or a path inside an allowed action is another action.
+	wantViolation(t, usesViolations(t, allUsesSteps+"      - uses: evil/checkout@v4\n", fixtureConfig()), "evil/checkout@v4")
+	wantViolation(t, usesViolations(t, allUsesSteps+"      - uses: ./.github/actions/x\n", fixtureConfig()), "./.github/actions/x")
+}
+
+func TestCheckUsesReportsAnUnusedAllowlistEntry(t *testing.T) {
+	// No step uses setup-go or the lint action.
+	vs := usesViolations(t, "      - uses: actions/checkout@v4\n", fixtureConfig())
+	wantViolation(t, vs, `"actions/setup-go" is used by no step`)
+	wantViolation(t, vs, `"golangci/golangci-lint-action" is used by no step`)
+}
+
+func TestCheckUsesNeedsTheLocalFormInTheMakefile(t *testing.T) {
+	cfg := fixtureConfig()
+	cfg.uses = map[string]useEntry{"actions/checkout": {local: "nosuchtarget"}}
+	wantViolation(t, usesViolations(t, "      - uses: actions/checkout@v4\n", cfg), `no target "nosuchtarget"`)
+}
+
+func TestTheLintActionExclusionIsReasoned(t *testing.T) {
+	e, ok := usesAllowlist["golangci/golangci-lint-action"]
+	if !ok || e.local != "lint" || strings.TrimSpace(e.exclusion) == "" {
+		t.Fatalf("golangci-lint-action must map to make lint with a written exclusion, got %+v", e)
+	}
+	for name, e := range usesAllowlist {
+		if name != "golangci/golangci-lint-action" && e.local != "" {
+			t.Errorf("%s: only the lint action has a local make form, got %q", name, e.local)
+		}
+	}
+}

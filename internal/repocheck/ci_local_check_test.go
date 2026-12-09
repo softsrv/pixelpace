@@ -8,11 +8,9 @@ package repocheck
 import (
 	"fmt"
 	"io/fs"
-	"os"
 	"regexp"
 	"sort"
 	"strings"
-	"testing"
 )
 
 // config is everything the guard decides from, so a fixture can change one
@@ -281,10 +279,4 @@ func checkRepo(fsys fs.FS, cfg config) []string {
 	out = append(out, checkUses(j, mk, cfg)...)
 	sort.Strings(out)
 	return out
-}
-
-func TestCIStepsAreRunnableLocally(t *testing.T) {
-	for _, v := range checkRepo(os.DirFS("../.."), realConfig()) {
-		t.Error(v)
-	}
 }

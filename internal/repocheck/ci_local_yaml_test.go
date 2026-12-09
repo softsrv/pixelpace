@@ -14,6 +14,8 @@ import (
 type yNode struct {
 	text   string // a scalar's text (a block scalar's lines joined by \n)
 	block  bool   // a | or > scalar
+	flow   bool   // a flow collection ({...} or [...]), kept as its source text
+	null   bool   // no value, ~ or null (a quoted "" is an empty string, not null)
 	isMap  bool
 	isList bool
 	keys   []string
@@ -133,7 +135,7 @@ func (p *yParser) value(indent int, rest string, no int) (*yNode, error) {
 		if l, ok := p.peek(); ok && (l.indent > indent || (l.indent == indent && isDash(l.text))) {
 			return p.block()
 		}
-		return &yNode{line: no}, nil
+		return &yNode{null: true, line: no}, nil
 	case yBlockRe.MatchString(rest):
 		var body []string
 		for p.pos < len(p.lines) {
@@ -149,7 +151,75 @@ func (p *yParser) value(indent int, rest string, no int) (*yNode, error) {
 		}
 		return &yNode{text: strings.Join(body, "\n"), block: true, line: no}, nil
 	}
+	return scalar(rest, no)
+}
+
+// scalar decodes an inline value the way YAML reads it: a quoted scalar is
+// unquoted (so `""` is empty, not two quote characters), a plain null is
+// empty, and a flow collection ({...} or [...]) is marked as one, never taken
+// for text the guard would trust.
+func scalar(rest string, no int) (*yNode, error) {
+	switch {
+	case rest == "~" || rest == "null" || rest == "Null" || rest == "NULL":
+		return &yNode{null: true, line: no}, nil
+	case strings.HasPrefix(rest, "{") || strings.HasPrefix(rest, "["):
+		return &yNode{text: rest, flow: true, line: no}, nil
+	case strings.HasPrefix(rest, `"`) || strings.HasPrefix(rest, "'"):
+		text, err := yUnquote(rest)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %v", no, err)
+		}
+		return &yNode{text: text, line: no}, nil
+	}
 	return &yNode{text: rest, line: no}, nil
+}
+
+// yUnquote reads one quoted YAML scalar and refuses anything but a comment after it.
+func yUnquote(s string) (string, error) {
+	q := s[0]
+	var b strings.Builder
+	i := 1
+	for ; i < len(s); i++ {
+		c := s[i]
+		if q == '\'' && c == '\'' {
+			if i+1 < len(s) && s[i+1] == '\'' {
+				b.WriteByte('\'')
+				i++
+				continue
+			}
+			break
+		}
+		if q == '"' && c == '\\' {
+			if i+1 >= len(s) {
+				return "", fmt.Errorf("unterminated quoted scalar %s", s)
+			}
+			i++
+			switch s[i] {
+			case '"', '\\', '/':
+				b.WriteByte(s[i])
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case '0':
+				b.WriteByte(0)
+			default:
+				return "", fmt.Errorf("unsupported escape \\%c in %s", s[i], s)
+			}
+			continue
+		}
+		if q == '"' && c == '"' {
+			break
+		}
+		b.WriteByte(c)
+	}
+	if i >= len(s) {
+		return "", fmt.Errorf("unterminated quoted scalar %s", s)
+	}
+	if tail := strings.TrimLeft(s[i+1:], " \t"); tail != "" && !(strings.HasPrefix(tail, "#") && len(tail) < len(s[i+1:])) {
+		return "", fmt.Errorf("content after a quoted scalar: %s", s)
+	}
+	return b.String(), nil
 }
 
 func (p *yParser) list(indent int) (*yNode, error) {
@@ -175,14 +245,14 @@ func (p *yParser) list(indent int) (*yNode, error) {
 			if next, ok := p.peek(); ok && next.indent > indent {
 				child, err = p.block()
 			} else {
-				child = &yNode{line: l.no}
+				child = &yNode{null: true, line: l.no}
 			}
 		case yKeyRe.MatchString(stripComment(content)):
 			p.lines[p.pos] = yLine{no: l.no, indent: off, text: content, raw: l.raw}
 			child, err = p.mapping(off)
 		default:
 			p.pos++
-			child = &yNode{text: stripComment(content), line: l.no}
+			child, err = scalar(stripComment(content), l.no)
 		}
 		if err != nil {
 			return nil, err
@@ -197,6 +267,10 @@ func (n *yNode) child(key string) *yNode {
 	}
 	return n.m[key]
 }
+
+// isNull: a key with no value (or ~ / null), which YAML reads as null, unlike
+// a quoted empty string.
+func isNull(n *yNode) bool { return n != nil && n.null }
 
 // ---- the workflow's job, as the guard sees it ----
 
@@ -230,7 +304,10 @@ func parseWorkflow(src, jobID string) (*job, error) {
 		return nil, fmt.Errorf("no job %q", jobID)
 	}
 	j := &job{keys: jn.keys}
-	if sv := jn.child("services"); sv != nil {
+	if sv := jn.child("services"); sv != nil && !isNull(sv) {
+		if !sv.isMap {
+			return nil, fmt.Errorf("line %d: job %q services is not a block mapping (the guard reads no flow or scalar form)", sv.line, jobID)
+		}
 		j.services = sv.keys
 	}
 	stepsNode := jn.child("steps")
@@ -251,9 +328,16 @@ func parseWorkflow(src, jobID string) (*job, error) {
 		if v := it.child("run"); v != nil {
 			s.run, s.runBlock = v.text, v.block
 		}
-		if e := it.child("env"); e != nil && e.isMap {
+		if e := it.child("env"); e != nil && !isNull(e) {
+			if !e.isMap {
+				return nil, fmt.Errorf("line %d: step %d env is not a block mapping (the guard reads no flow or scalar form)", e.line, i+1)
+			}
 			for _, k := range e.keys {
-				s.env[k] = e.m[k].text
+				v := e.m[k]
+				if v.isMap || v.isList || v.flow {
+					return nil, fmt.Errorf("line %d: step %d env %s is not a scalar", v.line, i+1, k)
+				}
+				s.env[k] = v.text
 			}
 		}
 		j.steps = append(j.steps, s)

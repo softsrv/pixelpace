@@ -387,7 +387,7 @@ func fetchFixture(makefileBody string, files map[string]string) []string {
 // Claim 4.3: a pinned, checksummed download is the one shape that passes.
 func TestScanFetchAcceptsAPinnedVerifiedDownload(t *testing.T) {
 	for name, mk := range map[string]string{
-		"make recipe":            "V := v1.2.3\nit:\n\tcurl -fsSL -o \"$$tmp/x.tgz\" https://h/x/$(V)/x.tgz && sha256sum \"$$tmp/x.tgz\" && [ \"$$got\" != abc ]\n",
+		"make recipe":            "V := v1.2.3\nit:\n\tcurl -fsSL -o \"$$tmp/x.tgz\" https://h/x/$(V)/x.tgz && got=$$(sha256sum \"$$tmp/x.tgz\") && if [ \"$${got%% *}\" != abc ]; then exit 1; fi\n",
 		"sha256sum -c":           "V := 1.2.3\nit:\n\tcurl -fsSL -o x.tgz https://h/$(V)/x.tgz\n\techo \"abc  x.tgz\" | sha256sum -c -\n",
 		"suffix subst":           "V := v1.2.3\nU = https://h/$(V)/x_$(V:v%=%).tgz\nit:\n\tcurl -fsSLo x.tgz $(U)\n\techo \"abc  x.tgz\" | sha256sum -c -\n",
 		"go install":             "V := v1.2.3\nit:\n\tgo install example.com/m/cmd/t@$(V)\n",
@@ -398,6 +398,72 @@ func TestScanFetchAcceptsAPinnedVerifiedDownload(t *testing.T) {
 	}
 	script := "V=1.2.3\nURL=https://h/$V/x.tgz\ncurl -fsSL --output \"$tmp\" \"$URL\"\nhave=$(sha256sum \"$tmp\")\nif [ \"$have\" != \"$want\" ]; then exit 1; fi\n"
 	wantClean(t, fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": script}))
+	for name, script := range map[string]string{
+		"equal or exit":           "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\n[ \"$have\" = \"$want\" ] || { echo bad >&2; exit 1; }\n",
+		"else branch exits":       "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\nif [ \"$have\" = \"$want\" ]; then echo ok; else echo bad >&2; exit 2; fi\n",
+		"sha256sum -c under set -e": "set -euo pipefail\ncurl -fsSL -o x https://h/v1.2.3/x\necho \"abc  x\" | sha256sum -c -\n",
+		"two URLs, each verified":   "A=https://h/v1.2.3/a\nB=https://h/v4.5.6/b\nget() {\n  curl -fsSL -o \"$2\" \"$1\"\n  have=$(sha256sum \"$2\")\n  [ \"$have\" = \"$3\" ] || return 4\n}\nget \"$A\" a abc\nget \"$B\" b def\necho \"fetched $A\"\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantClean(t, fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": script}))
+		})
+	}
+}
+
+// Claim 4.3, enforcement: a digest counts only when its mismatch stops the
+// unit. Each case hashes the downloaded file and compares something, but goes
+// on to use the file when the digest differs.
+func TestScanFetchRefusesADigestThatDoesNotStopTheUnit(t *testing.T) {
+	for _, tc := range []struct{ name, mk string }{
+		{"mismatch warns and extracts", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && if [ \"$$got\" != abc ]; then echo mismatch >&2; fi; tar -xzf x\n"},
+		{"mismatch exits 0", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && if [ \"$$got\" != abc ]; then exit 0; fi\n"},
+		{"bare hash, then an unrelated comparison", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && sha256sum x && [ \"$$a\" != b ] && exit 1\n"},
+		{"match branch exits", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && if [ \"$$got\" = abc ]; then exit 1; fi\n"},
+		{"equal and exit", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && [ \"$$got\" = abc ] && exit 1\n"},
+		{"sha256sum -c whose failure is ignored", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz\n\techo \"abc  x\" | sha256sum -c - || true\n"},
+		{"sha256sum -c inside an if", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz\n\tif echo \"abc  x\" | sha256sum -c -; then echo ok; fi\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { wantViolation(t, fetchFixture(tc.mk, nil), "sha256 is checked") })
+	}
+	// A script that does not stop on a failing line goes on past sha256sum -c.
+	vs := fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": "curl -fsSL -o x https://h/v1.2.3/x\necho \"abc  x\" | sha256sum -c -\ntar -xzf x\n"})
+	wantViolation(t, vs, "sha256 is checked")
+}
+
+// Claim 4.3, association: every URL needs a verified download of its own; a
+// verified curl elsewhere in the unit does not vouch for it.
+func TestScanFetchRefusesAURLNoVerifiedDownloadFetches(t *testing.T) {
+	verified := "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\nif [ \"$have\" != \"$want\" ]; then exit 1; fi\n"
+	for _, tc := range []struct{ name, extra string }{
+		{"python one-liner beside a verified curl", "python3 -c 'import urllib.request as u; u.urlretrieve(\"https://h/v2.0.0/y\", \"y\")'\n"},
+		{"variable given to another tool", "Y=https://h/v2.0.0/y\npython3 fetch.py \"$Y\"\n"},
+		{"unverified curl in a function", "get() {\n  curl -fsSL -o \"$2\" \"$1\"\n}\nget https://h/v2.0.0/y y\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": verified + tc.extra})
+			wantViolation(t, vs, "https://h/v2.0.0/y but fetches it with no curl or wget")
+		})
+	}
+	mk := "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && got=$$(sha256sum x) && if [ \"$$got\" != abc ]; then exit 1; fi\n\tpython3 -c 'u.urlretrieve(\"https://h/v2.0.0/y\", \"y\")'\n"
+	wantViolation(t, fetchFixture(mk, nil), "https://h/v2.0.0/y but fetches it with no curl or wget")
+}
+
+// Claim 4.3, source builds: sqlc is never built from source, pinned or not:
+// linking it fails under the runner's file-size limit.
+func TestScanFetchRefusesBuildingSqlcFromSource(t *testing.T) {
+	for name, mk := range map[string]string{
+		"go install pinned":  "it:\n\tgo install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1\n",
+		"go install via var": "V := v1.31.1\nit:\n\tgo install github.com/sqlc-dev/sqlc/cmd/sqlc@$(V)\n",
+		"go run pinned":      "it:\n\tgo run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate\n",
+		"go build":           "it:\n\tgo build -o bin/sqlc github.com/sqlc-dev/sqlc/cmd/sqlc\n",
+		"go get":             "it:\n\tgo get github.com/sqlc-dev/sqlc@v1.31.1\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantViolation(t, fetchFixture(mk, nil), "builds github.com/sqlc-dev/sqlc from source")
+		})
+	}
+	// A module that only shares the prefix is not sqlc.
+	wantClean(t, fetchFixture("it:\n\tgo install github.com/sqlc-dev/sqlc-gen-x/cmd/x@v1.0.0\n", nil))
 }
 
 func TestScanFetchRefusesEveryUnpinnedOrUnverifiedShape(t *testing.T) {

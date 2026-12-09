@@ -133,7 +133,7 @@ func TestRepoCI(t *testing.T) {
 		if !strings.Contains(text, "https://github.com/sqlc-dev/sqlc/releases/download/"+mk.vars["SQLC_VERSION"]+"/") {
 			t.Fatalf("sqlc-install's URL does not resolve to the pinned release: %s", text)
 		}
-		if got := scanUnit("sqlc-install", mk.targets["sqlc-install"].recipe, strings.Split(text, "\n"), nil); len(got) > 0 {
+		if got := scanUnit(makeUnit+`"sqlc-install"`, mk.targets["sqlc-install"].recipe, strings.Split(text, "\n"), nil); len(got) > 0 {
 			t.Errorf("the guard does not accept sqlc-install as pinned and verified: %v", got)
 		}
 	})
@@ -148,6 +148,12 @@ func TestRepoCI(t *testing.T) {
 			"is not written to a file whose sha256 is checked"},
 		"sqlc download unverified": {"Makefile", `if command -v sha256sum >/dev/null 2>&1; then got=$$(sha256sum "$$tmp/sqlc.tar.gz"); else got=$$(shasum -a 256 "$$tmp/sqlc.tar.gz"); fi`, `got=$$(wc -c "$$tmp/sqlc.tar.gz")`,
 			"is not written to a file whose sha256 is checked"},
+		"sqlc mismatch warns and installs": {"Makefile", "pinned $(SQLC_SHA256)\" >&2; \\\n\t\texit 1; \\", "pinned $(SQLC_SHA256)\" >&2; \\\n\t\ttrue; \\",
+			"is not written to a file whose sha256 is checked"},
+		"sqlc built from source before its download": {"Makefile", "\t@tmp=$$(mktemp -d) ||", "\tgo install github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION)\n\t@tmp=$$(mktemp -d) ||",
+			"builds github.com/sqlc-dev/sqlc from source"},
+		"an unverified URL beside the verified sqlc download": {"Makefile", "\t@tmp=$$(mktemp -d) ||", "\tpython3 -c 'import urllib.request as u; u.urlretrieve(\"https://h/v1.0.0/x\", \"x\")'\n\t@tmp=$$(mktemp -d) ||",
+			"https://h/v1.0.0/x but fetches it with no curl or wget"},
 		"docker run in the script outside the markers": {"scripts/test-integration.sh", "# repocheck: docker-mode end\n\nif [ \"$IT_SERVICES\" = docker ]", "# repocheck: docker-mode end\n\ndocker run --rm hello-world\nif [ \"$IT_SERVICES\" = docker ]",
 			"outside a marked docker-mode block"},
 		"psql in the script": {"scripts/test-integration.sh", "# repocheck: docker-mode end\n\nif [ \"$IT_SERVICES\" = docker ]", "# repocheck: docker-mode end\n\npsql \"$TEST_DATABASE_URL\" -c 'select 1'\nif [ \"$IT_SERVICES\" = docker ]",

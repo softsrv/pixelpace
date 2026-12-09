@@ -153,8 +153,14 @@ func toolsRun(line string, tools map[string]bool) []string {
 	found := map[string]bool{}
 	var scan func(line string, depth int)
 	scan = func(line string, depth int) {
-		if depth > 4 || casePatternRe.MatchString(line) {
+		if depth > 4 {
 			return
+		}
+		// A case arm's pattern is text; the command after it on the same
+		// line (`docker) pg_isready ;;`) still runs, so only the pattern is
+		// dropped.
+		if m := casePatternRe.FindString(line); m != "" {
+			line = line[len(m):]
 		}
 		for _, sub := range subshells(line) {
 			scan(sub, depth+1)
@@ -264,13 +270,40 @@ func scanTools(fsys fs.FS, mk *makefile, r reach, cfg config) []string {
 }
 
 // checkProvider: a script with a docker-mode block must have its no-Docker
-// provider on disk and reached from it, so the block is never the only way.
+// provider on disk and reached from the script itself (it, or a script it
+// names), so the block is never the only way. A provider some other CI root
+// reaches does not count: run alone, the script would have no services.
 func checkProvider(fsys fs.FS, script, provider string, r reach) []string {
 	if _, err := fs.Stat(fsys, provider); err != nil {
 		return []string{fmt.Sprintf("%s: its declared no-Docker provider %s does not exist", script, provider)}
 	}
-	if !r.hasScript(provider) {
+	if !scriptsReachedFrom(fsys, script, r)[provider] {
 		return []string{fmt.Sprintf("%s: its declared no-Docker provider %s is not reached from it", script, provider)}
 	}
 	return nil
+}
+
+// scriptsReachedFrom is the set of scripts `start` names, directly or through
+// the scripts it names, within the closure r already read (start included).
+func scriptsReachedFrom(fsys fs.FS, start string, r reach) map[string]bool {
+	seen := map[string]bool{}
+	queue := []string{start}
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		src, ok := r.scripts[p]
+		if seen[p] || !ok {
+			continue
+		}
+		seen[p] = true
+		code, _ := codeLines(src)
+		for _, l := range code {
+			for _, ref := range scriptRefRe.FindAllString(l, -1) {
+				if q, ok := resolveScript(fsys, p, ref); ok {
+					queue = append(queue, q)
+				}
+			}
+		}
+	}
+	return seen
 }

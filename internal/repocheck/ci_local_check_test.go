@@ -110,7 +110,10 @@ func classifyRun(run string, block bool, mk *makefile, cfg config) (target, viol
 	case strings.ContainsAny(run, "&|;<>$`\"'\\(){}*?!~#\r\n"):
 		return "", fmt.Sprintf("run %q uses shell syntax; a step must be one `make <target>`", run)
 	}
-	f := strings.Fields(run)
+	if r, ok := firstNonShellChar(run); ok {
+		return "", fmt.Sprintf("run %q holds %U, which the CI shell does not split words on; a step must be one `make <target>` in printable ASCII", run, r)
+	}
+	f := shellFields(run)
 	if cfg.goCommands[strings.Join(f, " ")] {
 		return "", ""
 	}
@@ -121,6 +124,26 @@ func classifyRun(run string, block bool, mk *makefile, cfg config) (target, viol
 		return "", fmt.Sprintf("run %q: the Makefile has no target %q", run, f[1])
 	}
 	return f[1], ""
+}
+
+// firstNonShellChar returns the first rune of run that is neither printable
+// ASCII nor a blank (space, tab). The CI shell splits words only on blanks,
+// so a Unicode space (a nonbreaking space, an ideographic space, ...) would
+// join `make` and its target into one command name there; anything outside
+// this set is refused rather than read the way the shell would not.
+func firstNonShellChar(run string) (rune, bool) {
+	for _, r := range run {
+		if r != ' ' && r != '\t' && (r < 0x21 || r > 0x7e) {
+			return r, true
+		}
+	}
+	return 0, false
+}
+
+// shellFields splits run into words the way the CI shell does for a command
+// with no shell syntax: on runs of spaces and tabs only.
+func shellFields(run string) []string {
+	return strings.FieldsFunc(run, func(r rune) bool { return r == ' ' || r == '\t' })
 }
 
 // checkSteps checks the shape of the job and of every step, and returns the

@@ -71,11 +71,11 @@ func parseMakefile(src string) *makefile {
 			}
 			continue
 		}
-		m := makeTargetRe.FindStringSubmatch(line)
-		if m == nil {
+		names, deps, ok := ruleLine(line, mk.vars)
+		if !ok {
 			continue
 		}
-		for _, name := range strings.Fields(m[1]) {
+		for _, name := range names {
 			if strings.HasPrefix(name, ".") || strings.ContainsAny(name, "%$") {
 				continue
 			}
@@ -84,9 +84,64 @@ func parseMakefile(src string) *makefile {
 				t = &makeTarget{}
 				mk.targets[name] = t
 			}
-			t.deps = append(t.deps, strings.Fields(m[2])...)
+			t.deps = append(t.deps, deps...)
 			current = append(current, t)
 		}
 	}
 	return mk
+}
+
+// ruleLine reads a rule line `targets: prerequisites`. GNU Make expands both
+// sides when it reads the line, with the variables assigned above it, so a
+// target or prerequisite named through a variable is the target Make runs.
+// A word only known at run time (a $(shell ...) or $(wildcard ...) result)
+// names no target the guard can follow and is dropped.
+func ruleLine(line string, vars map[string]string) (names, deps []string, ok bool) {
+	head, tail := line, ""
+	if strings.Contains(line, "$") {
+		// Split at the first ':' outside a $(...) reference, then expand.
+		colon := ruleColon(line)
+		if colon < 0 {
+			return nil, nil, false
+		}
+		head, tail = line[:colon], line[colon:]
+		head = expandMake(head, vars).text
+		tail = expandMake(tail, vars).text
+	}
+	m := makeTargetRe.FindStringSubmatch(head + tail)
+	if m == nil {
+		return nil, nil, false
+	}
+	return knownWords(m[1]), knownWords(m[2]), true
+}
+
+// ruleColon returns the index of the first ':' in line that is not inside a
+// $(...) or ${...} reference, or -1.
+func ruleColon(line string) int {
+	for i := 0; i < len(line); i++ {
+		switch {
+		case line[i] == '$' && i+1 < len(line) && (line[i+1] == '(' || line[i+1] == '{'):
+			end := matchClose(line, i+1)
+			if end < 0 {
+				return -1
+			}
+			i = end
+		case line[i] == '$':
+			i++
+		case line[i] == ':':
+			return i
+		}
+	}
+	return -1
+}
+
+// knownWords splits s into words, dropping any only known at run time.
+func knownWords(s string) []string {
+	var out []string
+	for _, w := range strings.Fields(s) {
+		if !strings.Contains(w, dyn) {
+			out = append(out, w)
+		}
+	}
+	return out
 }

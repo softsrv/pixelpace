@@ -314,3 +314,62 @@ func TestClosureFollowsPrerequisitesAndMakeCalls(t *testing.T) {
 		t.Fatalf("scripts = %s", got)
 	}
 }
+
+// serviceFixture is a job with the given services and one integration step.
+func serviceFixture(services, env string, files map[string]string, mutate func(*config)) []string {
+	wf := fixtureHeader + services + "    steps:\n      - run: make it\n" + env
+	mk := ".PHONY: it\nit:\n\t./scripts/it.sh\n"
+	m := map[string]string{"scripts/it.sh": "source scripts/provider.sh\n", "scripts/provider.sh": "x\n"}
+	for k, v := range files {
+		m[k] = v
+	}
+	cfg := fixtureConfig()
+	cfg.uses = nil
+	cfg.dockerScripts = map[string]string{}
+	cfg.providers = map[string]provider{
+		"db":    {script: "scripts/provider.sh", vars: []string{"DB_URL"}},
+		"cache": {script: "scripts/provider.sh", vars: []string{"CACHE_ADDR"}},
+	}
+	cfg.integrationScript = "scripts/it.sh"
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	return checkRepo(fixtureFS(wf, mk, m), cfg)
+}
+
+const (
+	svcBoth = "    services:\n      db:\n        image: x\n      cache:\n        image: y\n"
+	envBoth = "        env:\n          DB_URL: a\n          CACHE_ADDR: b\n"
+)
+
+// Claim 4.5.
+func TestCheckServicesNeedsAProviderAndItsVariables(t *testing.T) {
+	wantClean(t, serviceFixture(svcBoth, envBoth, nil, nil))
+
+	wantViolation(t, serviceFixture(svcBoth+"      mail:\n        image: z\n", envBoth, nil, nil),
+		`service "mail" has no declared no-Docker provider`)
+	wantViolation(t, serviceFixture(svcBoth, "        env:\n          DB_URL: a\n", nil, nil), "does not set CACHE_ADDR")
+	wantViolation(t, serviceFixture(svcBoth, "        env:\n          CACHE_ADDR: b\n", nil, nil), "does not set DB_URL")
+	wantViolation(t, serviceFixture(svcBoth, "", nil, nil), "does not set DB_URL")
+	wantViolation(t, serviceFixture(svcBoth, "        env:\n          DB_URL:\n          CACHE_ADDR: b\n", nil, nil), "does not set DB_URL")
+	wantViolation(t, serviceFixture(svcBoth, envBoth, nil, func(c *config) {
+		c.providers["db"] = provider{script: "scripts/missing.sh", vars: []string{"DB_URL"}}
+	}), "provider script scripts/missing.sh does not exist")
+}
+
+func TestCheckServicesFindsTheIntegrationStepByItsClosure(t *testing.T) {
+	// No step reaches the integration script.
+	wantViolation(t, serviceFixture(svcBoth, envBoth, nil, func(c *config) { c.integrationScript = "scripts/provider.sh.nothere" }),
+		"found 0")
+	// Two steps reach it.
+	wf := fixtureHeader + svcBoth + "    steps:\n      - run: make it\n" + envBoth + "      - run: make it2\n" + envBoth
+	mk := ".PHONY: it it2\nit:\n\t./scripts/it.sh\nit2:\n\t./scripts/it.sh\n"
+	cfg := fixtureConfig()
+	cfg.uses, cfg.dockerScripts = nil, map[string]string{}
+	cfg.providers = map[string]provider{"db": {script: "scripts/p.sh"}, "cache": {script: "scripts/p.sh"}}
+	cfg.integrationScript = "scripts/it.sh"
+	vs := checkRepo(fixtureFS(wf, mk, map[string]string{"scripts/it.sh": "x\n", "scripts/p.sh": "x\n"}), cfg)
+	wantViolation(t, vs, "found 2")
+	// A job with no services asks nothing of any step.
+	wantClean(t, serviceFixture("", "", nil, nil))
+}

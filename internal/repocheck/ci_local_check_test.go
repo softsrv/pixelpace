@@ -29,6 +29,18 @@ type config struct {
 	// denyScripts: scripts whose purpose is to refuse docker and psql; they
 	// name those tools only to deny them and are not scanned.
 	denyScripts map[string]bool
+	// providers: each service container of the job, with the no-Docker
+	// provider that fills the same role (claim 4.5).
+	providers map[string]provider
+	// integrationScript is the script whose closure marks the integration step.
+	integrationScript string
+}
+
+// provider is how a service is supplied without Docker: the script that starts
+// it, and the variables the integration step must pass for it.
+type provider struct {
+	script string
+	vars   []string
 }
 
 // useEntry is one allowed action: the make target that is its local form
@@ -78,6 +90,11 @@ func realConfig() config {
 			"scripts/test-integration.sh": "scripts/local-services.sh",
 		},
 		denyScripts: set("scripts/without-docker.sh"),
+		providers: map[string]provider{
+			"postgres": {script: "scripts/local-services.sh", vars: []string{"TEST_DATABASE_URL"}},
+			"valkey":   {script: "scripts/local-services.sh", vars: []string{"VALKEY_ADDR"}},
+		},
+		integrationScript: "scripts/test-integration.sh",
 	}
 }
 
@@ -171,6 +188,60 @@ func checkUses(j *job, mk *makefile, cfg config) []string {
 	return out
 }
 
+// integrationStep returns the index of every step whose closure reaches the
+// integration script.
+func integrationStep(fsys fs.FS, mk *makefile, targets map[int]string, cfg config) []int {
+	var idx []int
+	for i, t := range targets {
+		if closure(fsys, mk, []string{t}).hasScript(cfg.integrationScript) {
+			idx = append(idx, i)
+		}
+	}
+	sort.Ints(idx)
+	return idx
+}
+
+// checkServices: every service container has a declared no-Docker provider
+// whose script exists, and the integration step passes the variables the
+// providers of the job's services fill (a service the job does not declare
+// asks nothing of the step).
+func checkServices(fsys fs.FS, j *job, mk *makefile, targets map[int]string, cfg config) []string {
+	var out []string
+	need := map[string]bool{}
+	for _, name := range j.services {
+		p, ok := cfg.providers[name]
+		if !ok {
+			out = append(out, fmt.Sprintf("service %q has no declared no-Docker provider; add one to the provider table or remove the service", name))
+			continue
+		}
+		if _, err := fs.Stat(fsys, p.script); err != nil {
+			out = append(out, fmt.Sprintf("service %q: its provider script %s does not exist", name, p.script))
+		}
+		for _, v := range p.vars {
+			need[v] = true
+		}
+	}
+	if len(j.services) == 0 {
+		return out
+	}
+	steps := integrationStep(fsys, mk, targets, cfg)
+	if len(steps) != 1 {
+		return append(out, fmt.Sprintf("the job declares services, so exactly one step must run %s through a make target; found %d", cfg.integrationScript, len(steps)))
+	}
+	env := j.steps[steps[0]-1].env
+	var vars []string
+	for v := range need {
+		vars = append(vars, v)
+	}
+	sort.Strings(vars)
+	for _, v := range vars {
+		if strings.TrimSpace(env[v]) == "" {
+			out = append(out, fmt.Sprintf("step %d runs the integration tests but its env does not set %s, which a provider of the job's services fills", steps[0], v))
+		}
+	}
+	return out
+}
+
 func containsKey(keys []string, k string) bool {
 	for _, x := range keys {
 		if x == k {
@@ -205,6 +276,7 @@ func checkRepo(fsys fs.FS, cfg config) []string {
 	}
 	r := closure(fsys, mk, roots)
 	out = append(out, scanTools(fsys, mk, r, cfg)...)
+	out = append(out, checkServices(fsys, j, mk, targets, cfg)...)
 	out = append(out, checkUses(j, mk, cfg)...)
 	sort.Strings(out)
 	return out

@@ -260,16 +260,47 @@ var lookups = set("command", "which", "type")
 // isCommentLine reports a shell comment line.
 func isCommentLine(l string) bool { return strings.HasPrefix(strings.TrimSpace(l), "#") }
 
-// codeLines returns the lines of a script that are not comments, with their
-// 1-based numbers.
+// codeLines returns the logical commands of a shell text with the 1-based
+// number of each one's first physical line: a line ending in a backslash is
+// joined with the next one (the shell removes the backslash-newline pair),
+// so a command wrapped over several lines (`go \` / `  install ./x`) is read
+// whole by every scan. A comment line is skipped, and it never continues: a
+// backslash at the end of a comment is part of the comment.
 func codeLines(src string) (lines []string, numbers []int) {
+	var cur strings.Builder
+	first := 0
 	for i, l := range strings.Split(src, "\n") {
-		if !isCommentLine(l) {
-			lines = append(lines, l)
-			numbers = append(numbers, i+1)
+		if cur.Len() == 0 && first == 0 {
+			if isCommentLine(l) {
+				continue
+			}
+			first = i + 1
 		}
+		if continues(l) {
+			cur.WriteString(l[:len(l)-1])
+			continue
+		}
+		cur.WriteString(l)
+		lines = append(lines, cur.String())
+		numbers = append(numbers, first)
+		cur.Reset()
+		first = 0
+	}
+	if first != 0 {
+		lines = append(lines, cur.String())
+		numbers = append(numbers, first)
 	}
 	return lines, numbers
+}
+
+// continues reports whether a physical line ends in an unescaped backslash,
+// which joins it to the next line.
+func continues(l string) bool {
+	n := 0
+	for n < len(l) && l[len(l)-1-n] == '\\' {
+		n++
+	}
+	return n%2 == 1
 }
 
 // matchClose returns the index of the bracket closing the one at s[open].
@@ -341,9 +372,10 @@ func scanTools(fsys fs.FS, j *job, texts map[int]string) []string {
 	}
 	sort.Ints(idx)
 	for _, i := range idx {
-		for _, line := range strings.Split(texts[i], "\n") {
+		lines, numbers := codeLines(texts[i])
+		for k, line := range lines {
 			for _, t := range toolsRun(line, allTools) {
-				out = append(out, fmt.Sprintf("%s: Make's dry-run runs %s (%s): CI's make steps must not need it in the runner", stepName(j.steps[i-1]), t, strings.TrimSpace(line)))
+				out = append(out, fmt.Sprintf("%s: Make's dry-run line %d runs %s (%s): CI's make steps must not need it in the runner", stepName(j.steps[i-1]), numbers[k], t, strings.TrimSpace(line)))
 			}
 		}
 	}

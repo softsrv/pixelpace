@@ -183,7 +183,7 @@ func TestRepoCI(t *testing.T) {
 		"an optional include beside .env": {"Makefile", "-include .env\n", "-include .env\n-include ci.mk\n",
 			`"-include ci.mk"`},
 		"psql in a CI recipe": {"Makefile", "\tgo build -ldflags=", "\tpsql -c 'select 1'\n\tgo build -ldflags=",
-			"Make's dry-run runs psql"},
+			"runs psql (psql -c 'select 1'): CI's make steps must not need it"},
 		"a bare make in a CI recipe": {"Makefile", "\t@$(MAKE) --no-print-directory sqlc-generate", "\t@make --no-print-directory sqlc-generate",
 			"runs a bare `make`"},
 		"uses with an empty value": {".github/workflows/ci.yml", "uses: actions/setup-go@v5", `uses: ""`,

@@ -1,6 +1,8 @@
 package repocheck
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -52,6 +54,46 @@ func TestScanFetchReadsMakesDryRun(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			wantViolation(t, fixtureRepo("it", tc.mk, nil), tc.want)
 		})
+	}
+}
+
+// Claims 4.2 and 4.3: every scan reads logical commands, so a command wrapped
+// with a backslash-newline is read whole, in a shell file and in what Make
+// prints for a recipe (Make keeps the backslash-newline in -n output). Each
+// violation names the command's first line.
+func TestScansJoinContinuedCommands(t *testing.T) {
+	for _, tc := range []struct{ name, file, src, want string }{
+		{"go install split after go", "tools/setup.sh", "x=1\ngo \\\n  install ./cmd/tool\n", "tools/setup.sh:2 " + fetchViolation + ": runs go install"},
+		{"go get split", "tools/setup.sh", "go \\\n\tget \\\n\t./...\n", "tools/setup.sh:1 " + fetchViolation + ": runs go get"},
+		{"module path after a continued go run", "tools/setup.sh", "go run \\\n  github.com/x/y/cmd/z\n", "tools/setup.sh:1 " + fetchViolation + ": names the module path github.com/x/y/cmd/z"},
+		{"psql split from its env prefix", "tools/db.sh", "PGPASSWORD=x \\\n  psql -c x\n", "tools/db.sh:1 runs psql"},
+		{"docker split from sudo", "tools/db.sh", "sudo \\\n  docker run x\n", "tools/db.sh:1 runs docker outside"},
+		{"bare make split from env", "tools/db.sh", "env \\\n  make hidden\n", "tools/db.sh:1 runs a bare `make`"},
+		{"a second URL on a continued helper call", "tools/dl.sh", "fetch_verified \"https://example.com/a\" \\\n  \"$d\" \"$sha\" \\\n  \"https://example.com/b\"\n", "tools/dl.sh:1 " + fetchViolation + ": the URL https://example.com/b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantViolation(t, scriptsRepo(map[string]string{tc.file: tc.src}), tc.want)
+		})
+	}
+	for _, tc := range []struct{ name, mk, want string }{
+		{"go install split in a recipe", "it:\n\tgo \\\n\t  install ./cmd/tool\n", "Make's dry-run line:1 " + fetchViolation + ": runs go install"},
+		{"psql split in a recipe", "it:\n\t@true; \\\n\tpsql -c x\n", "Make's dry-run line 1 runs psql"},
+		{"bare make split in a recipe", "it:\n\t@true && \\\n\tmake hidden\nhidden:\n\t@:\n", "runs a bare `make`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantViolation(t, fixtureRepo("it", tc.mk, nil), tc.want)
+		})
+	}
+	// A backslash closing a comment does not continue it into code, and an
+	// escaped backslash does not continue a line.
+	wantClean(t, scriptsRepo(map[string]string{"tools/ok.sh": "# go \\\necho install\necho a\\\\\necho done\n"}))
+}
+
+func TestCodeLinesJoinsContinuations(t *testing.T) {
+	lines, numbers := codeLines("a \\\nb\n# c \\\nd\ne\\\\\nf \\\n")
+	got := strings.Join(lines, "|")
+	if got != "a b|d|e\\\\|f " || fmt.Sprint(numbers) != "[1 4 5 6]" {
+		t.Fatalf("codeLines = %q %v", got, numbers)
 	}
 }
 

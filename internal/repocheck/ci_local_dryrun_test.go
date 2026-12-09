@@ -111,9 +111,10 @@ func dryRun(fsys fs.FS, targets []string) (text string, problems []string) {
 		problems = append(problems, fmt.Sprintf("%s: GNU Make's dry-run wrote to stderr: %s", what, strings.TrimSpace(stderr.String())))
 	}
 	text = stdout.String()
-	for i, line := range strings.Split(text, "\n") {
+	lines, numbers := codeLines(text)
+	for k, line := range lines {
 		if runsBareMake(line) {
-			problems = append(problems, fmt.Sprintf("%s: dry-run line %d runs a bare `make` (%s); recursion must use $(MAKE), which the dry-run follows", what, i+1, strings.TrimSpace(line)))
+			problems = append(problems, fmt.Sprintf("%s: dry-run line %d runs a bare `make` (%s); recursion must use $(MAKE), which the dry-run follows", what, numbers[k], strings.TrimSpace(line)))
 		}
 	}
 	return text, problems

@@ -38,6 +38,8 @@ flowchart LR
     Mock[Dev mock PM5] --> Browser
     Browser --> Buffer[Browser sample buffer]
     Buffer -->|One sample per frame while open| Socket[Authenticated WebSocket on instance A]
+    Buffer -->|Socket closed: retain unsent frames| Reconnect[Browser reconnects with backoff]
+    Reconnect -->|On open: flush with original timestamps| Buffer
     Socket --> Ingest[RaceService.Ingest]
     Ingest -->|Commit sample| DB[(Postgres)]
     Ingest -->|After commit: publish| Valkey["Valkey: race:&lt;id&gt;"]
@@ -52,3 +54,9 @@ flowchart LR
 3. **Storage and fan-out.** `Ingest` locks the race, drops samples once it's finished, and otherwise inserts with the original client `sampled_at`. It commits before publishing, so a broadcast failure does not undo an insert. The [Valkey broadcaster](../internal/realtime/valkey.go) publishes to `race:<id>`; each connection subscribes through its own instance and the write pump forwards the subscribed events to the browser. Valkey's Go adapter forwards through an unbuffered channel; the [test fake](../internal/realtime/fake.go) has a 16-slot buffer per subscriber and drops messages when full.
 
 See [ADR 0001: WebSocket telemetry](adr/0001-websocket-for-race-telemetry.md) and [ADR 0002: distributed broadcast](adr/0002-distributed-broadcast-from-day-one.md).
+
+### Reconnect
+
+The race keeps running when a connection drops. The browser keeps collecting samples in its in-memory buffer, which has no application-level cap. The reconnect delay starts at 1 second, doubles up to 30 seconds, and resets when the socket opens. On open the browser submits the buffered samples in order, one per frame, with their original `sampled_at` values.
+
+If a flush is interrupted, the browser removes only the prefix whose `WebSocket.send()` calls returned without throwing, retaining the rest for the next flush. Removal means local submission, not server acknowledgement or persistence. Neither the app server nor Valkey replays missed events; replay here means only the browser submitting its remaining samples. See [ADR 0003: reconnect](adr/0003-buffer-and-replay-reconnect.md) and the [Connection entry in the domain glossary](../CONTEXT.md).

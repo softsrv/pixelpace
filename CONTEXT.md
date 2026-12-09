@@ -47,7 +47,7 @@ A running copy of the app process. Multiple Server Instances exist only for hori
 _Avoid_: Node, replica, pod, instance (when the meaning is ambiguous — always say "Server Instance" or "Connection")
 
 **Connection**:
-A single browser tab or device's live link to a Race. A racer holds at most one active Connection to a given Race at a time — a second tab/device attempting to join is rejected outright, never a takeover. A Race is never paused for a dropped Connection: the client buffers Telemetry Samples locally while disconnected and replays them, each with its original timestamp, once reconnected.
+A single browser tab or device's live link to a Race. A Server Instance accepts at most one active Connection per racer and Race — a second tab/device attempting to join that instance is rejected, never a takeover. A Race is never paused for a dropped Connection. The browser buffers Telemetry Samples locally and submits the remaining samples one per frame when the Connection reopens, each with its original `sampled_at`. The browser removes samples on local socket submission, not on server acknowledgement or persistence. The server does not replay samples.
 _Avoid_: Session (already used for auth device sessions), socket, instance
 
 **Room**:

@@ -338,6 +338,7 @@ func checkRepo(fsys fs.FS, cfg config) []string {
 	texts, v := dryRunSteps(fsys, j, targets)
 	out = append(out, v...)
 	out = append(out, scanTools(fsys, j, texts)...)
+	out = append(out, scanFetch(fsys, j, texts)...)
 	out = append(out, checkServices(fsys, j, texts, cfg)...)
 	out = append(out, checkUses(fsys, j, cfg)...)
 	sort.Strings(out)

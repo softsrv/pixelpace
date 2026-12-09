@@ -14,8 +14,8 @@ import (
 // not vacuous: Make's dry-run of the steps reaches the CI targets and the
 // integration script, and the docker-mode markers of
 // scripts/test-integration.sh are what keeps docker out of the rest of it.
-// TODO(plays fetch, realrepo): re-add the sqlc download and fetch assertions
-// (pinned URL, verified digest) against the new verified-fetch helper.
+// The sqlc download reaches the verified-fetch helper with the pinned URL and
+// digest, and breaking that download in the real tree is caught (claim 4.3).
 
 // repoRoot finds the repository by walking up from the test's directory to
 // go.mod, so the test does not depend on how deep this package sits.
@@ -105,6 +105,9 @@ func TestRepoCI(t *testing.T) {
 			"sqlc generate -f db/sqlc.yaml",  // sqlc-check, through $(MAKE) sqlc-generate
 			"go build -ldflags=",             // build
 			"./scripts/test-integration.sh",  // test-integration-env
+			// sqlc-install downloads through the helper, with the pinned
+			// release URL and the pinned digest as Make expands them.
+			`./scripts/fetch-verified.sh "https://github.com/sqlc-dev/sqlc/releases/download/v1.31.1/sqlc_1.31.1_`,
 		} {
 			if !strings.Contains(all.String(), want) {
 				t.Errorf("the dry-run of the CI steps does not print %q:\n%s", want, all.String())
@@ -132,6 +135,16 @@ func TestRepoCI(t *testing.T) {
 			"runs a bare `make`"},
 		"uses with an empty value": {".github/workflows/ci.yml", "uses: actions/setup-go@v5", `uses: ""`,
 			"empty or null value"},
+		"sqlc downloaded with curl instead of the helper": {"Makefile", `./scripts/fetch-verified.sh "$(SQLC_URL)" "$$tmp/sqlc.tar.gz" "$(SQLC_SHA256)"`, `curl -fsSL -o "$$tmp/sqlc.tar.gz" "$(SQLC_URL)"`,
+			"runs curl"},
+		"sqlc built from source": {"Makefile", `./scripts/fetch-verified.sh "$(SQLC_URL)" "$$tmp/sqlc.tar.gz" "$(SQLC_SHA256)" || exit 1; \`, `go install github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION) || exit 1; \`,
+			"runs go install"},
+		"a second URL beside the sqlc download": {"Makefile", `"$$tmp/sqlc.tar.gz" "$(SQLC_SHA256)" || exit 1`, `"$$tmp/sqlc.tar.gz" "$(SQLC_SHA256)" "https://example.com/x" || exit 1`,
+			"the URL https://example.com/x"},
+		"the local provider downloads with wget": {"scripts/local-services.sh", `fetch_verified "$VALKEY_URL"`, `wget -O - "$VALKEY_URL" >`,
+			"downloads outside scripts/fetch-verified.sh: runs wget"},
+		"the port probe aimed off loopback": {"scripts/local-services.sh", `"/dev/tcp/127.0.0.1/$port"`, `"/dev/tcp/$host/$port"`,
+			`opens /dev/tcp to the host "$host"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := realTree(t)

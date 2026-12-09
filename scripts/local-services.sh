@@ -10,14 +10,18 @@
 #                                      # the recorded pids would be lost
 #   # TEST_DATABASE_URL and VALKEY_ADDR are now exported.
 #
-# Supported host: linux/x86_64, non-root user (initdb refuses root); anything
-# else is refused by name before any download or process start.
+# Supported host: linux/x86_64, non-root user (initdb refuses root), GNU
+# timeout on PATH; anything else is refused by name before any download or
+# process start.
 #
 # Settings (all optional):
 #   LOCAL_SERVICES_CACHE        archive and extraction cache (.local/cache)
 #   LOCAL_SERVICES_PG_PORT      Postgres port (random free loopback port)
 #   LOCAL_SERVICES_VALKEY_PORT  Valkey port (random free loopback port)
-#   READY_ATTEMPTS, READY_INTERVAL  Valkey readiness loop (50 x 0.2s)
+#   LOCAL_SERVICES_DOWNLOAD_DEADLINE  seconds curl may spend retrying one
+#                               archive, Retry-After waits included (600)
+#   READY_ATTEMPTS, READY_INTERVAL  Valkey readiness loop (50 x 0.2s; each
+#                               probe is itself bounded by VALKEY_PROBE_SECONDS)
 #   TMPDIR                      where run directories pixelpace-it.* live
 #
 # Exit codes of start_local_services: 1 any failure, 3 a download failed (its
@@ -30,6 +34,8 @@ PG_JAR_SHA256="23da5a044b4fb7a5a081a45008c95749c873305328d73f86aefd56922ce1d29d"
 VALKEY_VERSION="8.1.4"
 VALKEY_URL="https://download.valkey.io/releases/valkey-${VALKEY_VERSION}-noble-x86_64.tar.gz"
 VALKEY_SHA256="85ebb3d4316ac960113f455a678f171c1509233284419164e5241b67f5144f50"
+# The longest one Valkey readiness probe may wait for an answer.
+VALKEY_PROBE_SECONDS=2
 
 LOCAL_SERVICES_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The directory of the current run; set by start_local_services, read by
@@ -44,9 +50,13 @@ LOCAL_SERVICES_RUN_DIR=""
 # DEST.partial.* file that is moved into place only after its digest matches,
 # so a leftover partial file never counts as the archive and an unverified
 # file is never left at DEST.
+# Retries are bounded by LOCAL_SERVICES_DOWNLOAD_DEADLINE seconds (600): no
+# retry starts, and no Retry-After wait is honoured, past that budget, so one
+# download ends within the budget plus one transfer's --max-time.
 # Returns 0 ok, 3 download failed, 4 checksum mismatch (message on stderr names DEST).
 fetch_verified() {
-  local url="$1" dest="$2" want="$3" have partial
+  local url="$1" dest="$2" want="$3" have partial status=0
+  local deadline="${LOCAL_SERVICES_DOWNLOAD_DEADLINE:-600}"
   if [ -f "$dest" ]; then
     have="$(sha256sum "$dest" | cut -d' ' -f1)"
     if [ "$have" = "$want" ]; then
@@ -60,11 +70,12 @@ fetch_verified() {
     echo "download failed: cannot create a temporary file next to $dest" >&2
     return 3
   }
-  if ! curl --fail --silent --show-error --location \
-    --connect-timeout 20 --max-time 300 --retry 2 \
-    --output "$partial" "$url"; then
+  curl --fail --silent --show-error --location \
+    --connect-timeout 20 --max-time 300 --retry 2 --retry-max-time "$deadline" \
+    --output "$partial" "$url" || status=$?
+  if [ "$status" -ne 0 ]; then
     rm -f "$partial"
-    echo "download failed: $url -> $dest" >&2
+    echo "download failed: $url -> $dest (curl exit $status; retries are bounded by ${deadline}s)" >&2
     return 3
   fi
   have="$(sha256sum "$partial" | cut -d' ' -f1)"
@@ -149,6 +160,19 @@ stop_run_dir() {
         pids+=("$pid")
       fi
     done <"$dir/procs"
+  fi
+  # A postmaster whose start was interrupted (pg_ctl had not returned, so
+  # procs has no line for it) is found through its own lock file, and stopped
+  # only when it runs the binary written to DIR/pg_exe before pg_ctl ran.
+  if [ -f "$dir/pg_exe" ] && [ -f "$dir/pgdata/postmaster.pid" ]; then
+    read -r exe <"$dir/pg_exe" || true
+    pid="$(head -n 1 "$dir/pgdata/postmaster.pid" 2>/dev/null)"
+    if [ -n "$pid" ] && [ -n "$exe" ] && pid_alive "$pid" && [ "$(pid_exe "$pid")" = "$exe" ]; then
+      case " ${pids[*]-} " in
+        *" $pid "*) ;;
+        *) pids+=("$pid") ;;
+      esac
+    fi
   fi
   # Fast shutdown for Postgres, termination for Valkey; both exit promptly.
   for pid in ${pids[@]+"${pids[@]}"}; do
@@ -257,9 +281,20 @@ extract_archives() {
   return 0
 }
 
-# record_proc DIR PID: note a started process and its binary in DIR/procs.
+# record_proc DIR PID EXE: note a started process and the binary it was
+# started as in DIR/procs. EXE is what the caller executed, never read back
+# from /proc/PID/exe: a child just forked by `&` may not have reached exec
+# yet and would read as the shell, which cleanup would then skip.
 record_proc() {
-  printf '%s\t%s\n' "$2" "$(pid_exe "$2")" >>"$1/procs"
+  printf '%s\t%s\n' "$2" "$(readlink -f "$3")" >>"$1/procs"
+}
+
+# valkey_answers CLI PORT PID: the Valkey on loopback PORT answers INFO with
+# process_id PID. One probe waits at most VALKEY_PROBE_SECONDS, so a listener
+# that accepts and never answers fails the probe instead of hanging the start.
+valkey_answers() {
+  timeout -k 1 "$VALKEY_PROBE_SECONDS" "$1" -h 127.0.0.1 -p "$2" info server 2>/dev/null |
+    grep -Eq "^process_id:${3}[[:space:]]*\$"
 }
 
 # start_local_services: download (once), then start Postgres and Valkey and
@@ -273,6 +308,10 @@ start_local_services() {
 
   require_supported_host || return 1
   require_non_root || return 1
+  command -v timeout >/dev/null || {
+    echo "Error: local services need GNU timeout on PATH to bound Valkey readiness probes" >&2
+    return 1
+  }
 
   sweep_stale_runs
 
@@ -320,12 +359,16 @@ fsync = off
 synchronous_commit = off
 full_page_writes = off
 CONF
+  # Name the postmaster binary before it starts: a TERM or SIGKILL while
+  # pg_ctl waits leaves no procs line, and cleanup finds the postmaster
+  # through pgdata/postmaster.pid and this file instead (stop_run_dir).
+  readlink -f "$LS_PG_HOME/bin/postgres" >"$dir/pg_exe" || return 1
   "$LS_PG_HOME/bin/pg_ctl" -D "$dir/pgdata" -o "-p $pg_port" -l "$dir/postgres.log" -w -t 60 start \
     >"$dir/pg_ctl.log" 2>&1 </dev/null || rc=$?
   # Record the postmaster even when it is not ready, so the trap stops it.
   if [ -f "$dir/pgdata/postmaster.pid" ]; then
     pid="$(head -n 1 "$dir/pgdata/postmaster.pid")"
-    [ -n "$pid" ] && record_proc "$dir" "$pid"
+    [ -n "$pid" ] && record_proc "$dir" "$pid" "$LS_PG_HOME/bin/postgres"
   fi
   if [ "$rc" -ne 0 ]; then
     echo "Error: PostgreSQL did not become ready on port $pg_port within 60s:" >&2
@@ -339,7 +382,7 @@ CONF
     --save "" --appendonly no --dir "$dir/valkey" \
     >"$dir/valkey.log" 2>&1 </dev/null &
   pid=$!
-  record_proc "$dir" "$pid"
+  record_proc "$dir" "$pid" "$LS_VALKEY_HOME/bin/valkey-server"
   ready=0
   for i in $(seq 1 "$attempts"); do
     sleep "$interval"
@@ -349,14 +392,13 @@ CONF
       return 1
     fi
     # The answer must come from this process, not from another listener.
-    if "$LS_VALKEY_HOME/bin/valkey-cli" -h 127.0.0.1 -p "$valkey_port" info server 2>/dev/null |
-      grep -Eq "^process_id:${pid}[[:space:]]*\$" && pid_alive "$pid"; then
+    if valkey_answers "$LS_VALKEY_HOME/bin/valkey-cli" "$valkey_port" "$pid" && pid_alive "$pid"; then
       ready=1
       break
     fi
   done
   if [ "$ready" -ne 1 ]; then
-    echo "Error: Valkey did not answer on port $valkey_port after $attempts attempts of ${interval}s" >&2
+    echo "Error: Valkey did not answer on port $valkey_port after $attempts attempts of ${interval}s (each probe bounded by ${VALKEY_PROBE_SECONDS}s)" >&2
     return 1
   fi
 

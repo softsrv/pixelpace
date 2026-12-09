@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -23,8 +27,9 @@ import (
 // Tests of scripts/local-services.sh, the pinned and sha256-verified local
 // Postgres and Valkey. The download and host checks run in real bash with file
 // URLs and shadowed commands; the service tests start the real binaries from
-// the cache (.local/cache, downloaded once) and a download failure skips them
-// with the stderr as the reason.
+// the cache (.local/cache, downloaded once). A download failure skips them with
+// the stderr as the reason, except on CI, where it fails them (downloadFailed);
+// a host the services refuse (not linux/amd64, or root) skips them.
 
 const libName = "local-services.sh"
 
@@ -221,18 +226,88 @@ func TestFetchVerified(t *testing.T) {
 		}
 	})
 
-	// File URLs have no HTTP status and cannot hang, so the tests above cannot
-	// show that an HTTP error fails or that a download is time-bounded; those
-	// parts are carried by curl's own flags, which this asserts are in the recipe.
-	t.Run("the recipe carries the HTTP-error and time-bound flags", func(t *testing.T) {
-		b, err := os.ReadFile(libName)
-		if err != nil {
-			t.Fatal(err)
+	// File URLs have no HTTP status and cannot hang: these cases serve over real
+	// HTTP from a loopback server.
+	httpEnv := []string{"no_proxy=127.0.0.1", "NO_PROXY=127.0.0.1"}
+
+	t.Run("an HTTP error status exits 3 and leaves no file", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// A body whose digest matches: only --fail makes the 404 a failure.
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write(good)
+		}))
+		defer srv.Close()
+		dest := filepath.Join(t.TempDir(), "a.bin")
+		r := runBash(t, `fetch_verified "$URL" "$DEST" "$SHA"`, append(httpEnv, "URL="+srv.URL+"/a.bin", "DEST="+dest, "SHA="+want)...)
+		if r.exit != 3 {
+			t.Fatalf("exit = %d, want 3 for an HTTP 404; stderr: %s", r.exit, r.stderr)
 		}
-		src := string(b)
-		for _, flag := range []string{"--fail", "--connect-timeout", "--max-time", "--retry"} {
-			if !strings.Contains(src, flag) {
-				t.Errorf("fetch_verified's curl is missing %s", flag)
+		if !strings.Contains(r.stderr, "download failed") {
+			t.Errorf("message must name the failure: %q", r.stderr)
+		}
+		if _, err := os.Stat(dest); err == nil {
+			t.Error("dest exists after an HTTP error")
+		}
+		if p := partials(t, dest); len(p) != 0 {
+			t.Errorf("partial files left: %v", p)
+		}
+	})
+
+	t.Run("a transient HTTP 503 is retried", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write(good)
+		}))
+		defer srv.Close()
+		dest := filepath.Join(t.TempDir(), "a.bin")
+		r := runBash(t, `fetch_verified "$URL" "$DEST" "$SHA"`, append(httpEnv, "URL="+srv.URL+"/a.bin", "DEST="+dest, "SHA="+want)...)
+		if r.exit != 0 {
+			t.Fatalf("exit = %d after one 503, want a retry to succeed; stderr: %s", r.exit, r.stderr)
+		}
+		if read(t, dest) != string(good) {
+			t.Error("dest does not hold the downloaded bytes")
+		}
+		if n := calls.Load(); n != 2 {
+			t.Errorf("server saw %d requests, want 2", n)
+		}
+	})
+
+	// A stall cannot be waited out in a unit test (the bound is minutes), so
+	// this records the arguments of the curl fetch_verified actually runs and
+	// asserts each bound is applied there with a finite value.
+	t.Run("the curl it runs is bounded in time", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(good)
+		}))
+		defer srv.Close()
+		dest := filepath.Join(t.TempDir(), "a.bin")
+		argsPath := filepath.Join(t.TempDir(), "args")
+		r := runBash(t, `curl() { printf '%s\n' "$@" >"$ARGS"; command curl "$@"; }; fetch_verified "$URL" "$DEST" "$SHA"`,
+			append(httpEnv, "URL="+srv.URL+"/a.bin", "DEST="+dest, "SHA="+want, "ARGS="+argsPath)...)
+		if r.exit != 0 {
+			t.Fatalf("exit = %d, stderr: %s", r.exit, r.stderr)
+		}
+		b, err := os.ReadFile(argsPath)
+		if err != nil {
+			t.Fatalf("fetch_verified did not run curl: %v", err)
+		}
+		args := strings.Split(strings.TrimSpace(string(b)), "\n")
+		value := func(flag string) (int, bool) {
+			for i, a := range args {
+				if a == flag && i+1 < len(args) {
+					n, err := strconv.Atoi(args[i+1])
+					return n, err == nil
+				}
+			}
+			return 0, false
+		}
+		for _, flag := range []string{"--connect-timeout", "--max-time"} {
+			if n, ok := value(flag); !ok || n <= 0 || n > 600 {
+				t.Errorf("curl %s = %d (set %v), want a bound in 1..600 s; args: %q", flag, n, ok, args)
 			}
 		}
 	})
@@ -340,6 +415,7 @@ if [ "$rc" -ne 0 ]; then
 fi
 sleep 120 >/dev/null 2>&1 &
 SL=$!
+sed 's/^/PROC /' "$LOCAL_SERVICES_RUN_DIR/procs"
 echo "READY dir=$LOCAL_SERVICES_RUN_DIR pg=$TEST_DATABASE_URL valkey=$VALKEY_ADDR sleep=$SL"
 case "$ENDING" in
   exit0) exit 0 ;;
@@ -467,11 +543,16 @@ func startWrapper(t *testing.T, tmp, ending string, allowFail bool, extra ...str
 					w.sleepPid, _ = strconv.Atoi(v)
 				}
 			}
-			b, err := os.ReadFile(filepath.Join(w.dir, "procs"))
-			if err != nil {
-				t.Fatalf("no procs file in the run directory: %v", err)
+			// The wrapper copies procs to stdout before READY, so the pids are
+			// read even when a case's ending removes the run directory at once.
+			for _, l := range strings.Split(out[:i], "\n") {
+				if strings.HasPrefix(l, "PROC ") {
+					w.procs = append(w.procs, parseProcs(t, strings.TrimPrefix(l, "PROC "), "")...)
+				}
 			}
-			w.procs = parseProcs(t, string(b), "")
+			if len(w.procs) == 0 {
+				t.Fatalf("no processes recorded in the run directory's procs; stdout:\n%s\nstderr:\n%s", out, w.stderr())
+			}
 			return w
 		}
 		select {
@@ -491,7 +572,7 @@ func startWrapper(t *testing.T, tmp, ending string, allowFail bool, extra ...str
 				}
 			}
 			if strings.Contains(stderr, "START_FAILED rc=3") && strings.Contains(stderr, "download failed:") {
-				t.Skipf("local services unavailable (download failed): %s", stderr)
+				downloadFailed(t, stderr)
 			}
 			if !allowFail {
 				t.Fatalf("start_local_services failed (wrapper exit %d):\n%s", w.exit, stderr)
@@ -505,17 +586,61 @@ func startWrapper(t *testing.T, tmp, ending string, allowFail bool, extra ...str
 	}
 }
 
+// downloadFailed ends a test whose pinned archives could not be downloaded:
+// a failure where downloadMustSucceed says the host must reach them, else a
+// skip with the stderr.
+func downloadFailed(t *testing.T, stderr string) {
+	t.Helper()
+	if downloadMustSucceed(os.Getenv("CI")) {
+		t.Fatalf("local services unavailable on CI (download failed); the runner must reach the pinned archives:\n%s", stderr)
+	}
+	t.Skipf("local services unavailable (download failed): %s", stderr)
+}
+
+// downloadMustSucceed reports whether a download failure fails the test: on CI
+// (CI set non-empty and not "false", as every GitHub Actions runner sets it)
+// a removed release or a mistyped URL must turn the run red, never skip it.
+func downloadMustSucceed(ci string) bool {
+	return ci != "" && !strings.EqualFold(ci, "false") && ci != "0"
+}
+
+func TestDownloadMustSucceed(t *testing.T) {
+	for ci, want := range map[string]bool{
+		"true": true, "1": true, "TRUE": true, "yes": true,
+		"": false, "false": false, "False": false, "0": false,
+	} {
+		if got := downloadMustSucceed(ci); got != want {
+			t.Errorf("downloadMustSucceed(%q) = %v, want %v", ci, got, want)
+		}
+	}
+}
+
+// requireServiceHost skips a test that starts the real services on a host
+// start_local_services refuses by design: one not linux/amd64, or root (initdb
+// refuses root). Those refusals are TestStartLocalServicesRefusesBeforeAnything's.
+func requireServiceHost(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		t.Skipf("local services support linux/amd64 only, this is %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("local services refuse root (initdb); the refusal is covered by TestStartLocalServicesRefusesBeforeAnything")
+	}
+}
+
 // warmCache downloads and unpacks both archives once, serially, so the parallel
-// cases never race on the shared repo cache. A download failure skips.
+// cases never race on the shared repo cache. It first skips hosts the services
+// refuse; a download failure ends the test as downloadFailed says.
 func warmCache(t *testing.T) {
 	t.Helper()
+	requireServiceHost(t)
 	tmp := t.TempDir()
 	r := runBash(t, `
 fetch_verified "$PG_JAR_URL" "$LOCAL_SERVICES_LIB_DIR/../.local/cache/embedded-postgres-${PG_VERSION}.jar" "$PG_JAR_SHA256" || exit $?
 fetch_verified "$VALKEY_URL" "$LOCAL_SERVICES_LIB_DIR/../.local/cache/valkey-${VALKEY_VERSION}-noble-x86_64.tar.gz" "$VALKEY_SHA256" || exit $?
 `, "TMPDIR="+tmp)
 	if r.exit == 3 && strings.Contains(r.stderr, "download failed:") {
-		t.Skipf("local services unavailable (download failed): %s", r.stderr)
+		downloadFailed(t, r.stderr)
 	}
 	if r.exit != 0 {
 		t.Fatalf("fetching the pinned archives failed (exit %d): %s", r.exit, r.stderr)

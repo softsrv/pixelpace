@@ -62,7 +62,9 @@ cleanup() {
   if [ "$IT_SERVICES" = local ]; then
     stop_local_services
   fi
-  if [ "$IT_SERVICES" = docker ]; then
+  # SUFFIX is set just before the first container is created: with it empty no
+  # container exists, and the removal (which needs TIMEOUT_BIN) is not tried.
+  if [ "$IT_SERVICES" = docker ] && [ -n "$SUFFIX" ]; then
     remove_run_containers || clean=1
     if [ "$DOCKER_RUN_INCOMPLETE" -eq 1 ]; then
       # A killed `docker run` client can leave the daemon creating the container
@@ -284,12 +286,17 @@ start_docker_services() {
   export VALKEY_ADDR="127.0.0.1:${VALKEY_PORT}"
 }
 
-# IT_SERVICES unset: use Docker when it answers, else the local binaries. The
-# probe needs a time limit; without timeout/gtimeout Docker cannot be probed
-# safely, so the local binaries are used.
+# IT_SERVICES unset: use Docker when it answers, else the local binaries. With
+# no docker command Docker is unreachable, so local is used. The probe needs a
+# time limit: with docker present but no timeout/gtimeout, reachability is
+# unknown, so the Docker path runs and names the missing prerequisite rather
+# than treating a missing tool as an unreachable Docker.
 if [ "$AUTO_MODE" -eq 1 ]; then
   resolve_timeout_bin
-  if [ -z "$TIMEOUT_BIN" ] || ! run_bounded 15 "docker info" docker info >/dev/null 2>&1; then
+  if ! command -v docker >/dev/null 2>&1; then
+    IT_SERVICES=local
+    echo "Docker is not installed: starting local Postgres and Valkey (IT_SERVICES=docker requires Docker)" >&2
+  elif [ -n "$TIMEOUT_BIN" ] && ! run_bounded 15 "docker info" docker info >/dev/null 2>&1; then
     IT_SERVICES=local
     echo "Docker is not reachable: starting local Postgres and Valkey (IT_SERVICES=docker requires Docker)" >&2
   fi

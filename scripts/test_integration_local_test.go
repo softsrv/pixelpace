@@ -141,11 +141,16 @@ func TestIntegrationScriptLocalServices(t *testing.T) {
 	requireServiceHost(t)
 
 	cases := []struct {
-		name string
-		env  []string
+		name   string
+		env    []string
+		relTmp bool // TMPDIR is an existing repo-relative directory
 	}{
-		{"docker down, IT_SERVICES unset", []string{"STUB_INFO=down"}},
-		{"IT_SERVICES=local, docker up", []string{"STUB_INFO=ok", "IT_SERVICES=local"}},
+		{"docker down, IT_SERVICES unset", []string{"STUB_INFO=down"}, false},
+		{"IT_SERVICES=local, docker up", []string{"STUB_INFO=ok", "IT_SERVICES=local"}, false},
+		// Finding relative-tmpdir-launch-paths: the launches change directory
+		// into the run, so a run path built from a relative TMPDIR must be
+		// made absolute first or PostgreSQL never starts.
+		{"IT_SERVICES=local, repo-relative TMPDIR", []string{"STUB_INFO=down", "IT_SERVICES=local"}, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -153,7 +158,28 @@ func TestIntegrationScriptLocalServices(t *testing.T) {
 			// and verify both pinned archives; nothing is prewarmed.
 			cache := filepath.Join(t.TempDir(), "cache")
 			env := append(append([]string{}, c.env...), "LOCAL_SERVICES_CACHE="+cache)
+			relTmp := ""
+			var err error
+			if c.relTmp {
+				if err := os.MkdirAll(filepath.Join("..", ".local"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				abs, err := os.MkdirTemp(filepath.Join("..", ".local"), "tmp-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.RemoveAll(abs) })
+				// Relative to the repo root, where the script runs.
+				relTmp = filepath.Join(".local", filepath.Base(abs))
+				env = append(env, "TMPDIR="+relTmp)
+			}
 			r := runLocalScript(t, env, true, "-run", "TestMigration000020ReversibleIntegration")
+			if relTmp != "" {
+				// Leftovers are looked for by the absolute run base.
+				if r.tmp, err = filepath.Abs(filepath.Join("..", relTmp)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if r.exit == 3 && strings.Contains(r.stderr, "download failed:") {
 				downloadFailed(t, r.stderr)
 			}

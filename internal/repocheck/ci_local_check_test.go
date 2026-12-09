@@ -29,6 +29,9 @@ type config struct {
 	// integrationScript is the script whose name in a step's dry-run text
 	// marks the integration step.
 	integrationScript string
+	// integrationVars are the endpoint variables integrationScript requires
+	// in env mode; the integration step must set each, services or not.
+	integrationVars []string
 }
 
 // provider is how a service is supplied without Docker: the script that starts
@@ -86,6 +89,9 @@ func realConfig() config {
 			"valkey":   {script: "scripts/local-services.sh", vars: []string{"VALKEY_ADDR"}},
 		},
 		integrationScript: "scripts/test-integration.sh",
+		// As scripts/test-integration.sh's env mode reads them (its
+		// `for var in ...` check; TestRepoCI pins the two lists together).
+		integrationVars: []string{"TEST_DATABASE_URL", "VALKEY_ADDR"},
 	}
 }
 
@@ -248,12 +254,18 @@ func namesScript(text, base string) bool {
 }
 
 // checkServices: every service container has a declared no-Docker provider
-// whose script exists, and the integration step passes the variables the
-// providers of the job's services fill (a service the job does not declare
-// asks nothing of the step).
+// whose script exists; and whenever a step reaches the integration script it
+// is exactly one step, and its env sets every endpoint variable the script
+// needs in env mode (cfg.integrationVars, whatever services the job declares)
+// plus every variable the providers of the job's services fill. A job with
+// services but no integration step is a violation; a job with neither asks
+// nothing.
 func checkServices(fsys fs.FS, j *job, texts map[int]string, cfg config) []string {
 	var out []string
 	need := map[string]bool{}
+	for _, v := range cfg.integrationVars {
+		need[v] = true
+	}
 	for _, name := range j.services {
 		p, ok := cfg.providers[name]
 		if !ok {
@@ -267,12 +279,12 @@ func checkServices(fsys fs.FS, j *job, texts map[int]string, cfg config) []strin
 			need[v] = true
 		}
 	}
-	if len(j.services) == 0 {
-		return out
-	}
 	steps := integrationStep(texts, cfg)
-	if len(steps) != 1 {
-		return append(out, fmt.Sprintf("the job declares services, so exactly one step must run %s through a make target; found %d", cfg.integrationScript, len(steps)))
+	switch {
+	case len(steps) == 0 && len(j.services) == 0:
+		return out
+	case len(steps) != 1:
+		return append(out, fmt.Sprintf("exactly one step must run %s through a make target (the job declares %d services); found %d", cfg.integrationScript, len(j.services), len(steps)))
 	}
 	env := j.steps[steps[0]-1].env
 	var vars []string
@@ -282,7 +294,7 @@ func checkServices(fsys fs.FS, j *job, texts map[int]string, cfg config) []strin
 	sort.Strings(vars)
 	for _, v := range vars {
 		if strings.TrimSpace(env[v]) == "" {
-			out = append(out, fmt.Sprintf("step %d runs the integration tests but its env does not set %s, which a provider of the job's services fills", steps[0], v))
+			out = append(out, fmt.Sprintf("step %d runs the integration tests but its env does not set %s, which %s needs in env mode", steps[0], v, cfg.integrationScript))
 		}
 	}
 	return out

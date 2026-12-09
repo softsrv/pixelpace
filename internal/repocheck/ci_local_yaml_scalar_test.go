@@ -20,10 +20,12 @@ func TestCheckServicesRefusesAServicesFormItCannotRead(t *testing.T) {
 			wantViolation(t, serviceFixture(services, envBoth, nil, nil), "services is not a block mapping")
 		})
 	}
-	// An empty or null services key still declares none.
-	wantClean(t, serviceFixture("    services:\n", "", nil, nil))
-	wantClean(t, serviceFixture("    services: ~\n", "", nil, nil))
-	wantClean(t, serviceFixture("    services: null\n", "        env:\n", nil, nil))
+	// An empty or null services key still declares none (the integration
+	// step's endpoints are required whatever services are declared).
+	wantClean(t, serviceFixture("    services:\n", envBoth, nil, nil))
+	wantClean(t, serviceFixture("    services: ~\n", envBoth, nil, nil))
+	wantClean(t, serviceFixture("    services: null\n", envBoth, nil, nil))
+	wantViolation(t, serviceFixture("    services: null\n", "        env:\n", nil, nil), "does not set DB_URL")
 }
 
 // An endpoint set to an empty value in any YAML spelling is unset: quoted

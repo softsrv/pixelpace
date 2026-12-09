@@ -482,6 +482,7 @@ func serviceFixture(services, env string, files map[string]string, mutate func(*
 		"cache": {script: "scripts/provider.sh", vars: []string{"CACHE_ADDR"}},
 	}
 	cfg.integrationScript = "scripts/it.sh"
+	cfg.integrationVars = []string{"DB_URL", "CACHE_ADDR"}
 	if mutate != nil {
 		mutate(&cfg)
 	}
@@ -508,6 +509,19 @@ func TestCheckServicesNeedsAProviderAndItsVariables(t *testing.T) {
 	}), "provider script scripts/missing.sh does not exist")
 }
 
+// Claim 4.5: the integration step's endpoint variables are required by the
+// script, not by the declared services, so removing a service together with
+// its endpoint (or providing it externally and forgetting the env entry)
+// still fails.
+func TestCheckServicesRequiresEndpointsWithoutServices(t *testing.T) {
+	svcDB := "    services:\n      db:\n        image: x\n"
+	wantViolation(t, serviceFixture(svcDB, "        env:\n          DB_URL: a\n", nil, nil), "does not set CACHE_ADDR, which scripts/it.sh needs in env mode")
+	wantViolation(t, serviceFixture("", "        env:\n          DB_URL: a\n", nil, nil), "does not set CACHE_ADDR")
+	wantViolation(t, serviceFixture("", "", nil, nil), "does not set DB_URL")
+	// External services with both endpoints set pass.
+	wantClean(t, serviceFixture("", envBoth, nil, nil))
+}
+
 func TestCheckServicesFindsTheIntegrationStepByItsDryRun(t *testing.T) {
 	// No step's dry-run runs the integration script.
 	wantViolation(t, serviceFixture(svcBoth, envBoth, nil, func(c *config) { c.integrationScript = "scripts/nothere.sh" }),
@@ -519,12 +533,13 @@ func TestCheckServicesFindsTheIntegrationStepByItsDryRun(t *testing.T) {
 	cfg.uses = nil
 	cfg.providers = map[string]provider{"db": {script: "scripts/p.sh"}, "cache": {script: "scripts/p.sh"}}
 	cfg.integrationScript = "scripts/it.sh"
+	cfg.integrationVars = nil
 	files := map[string]string{"scripts/it.sh": "x=1\n", "scripts/p.sh": "x=1\n"}
 	wantClean(t, checkRepo(fixtureFS(wf, mk, files), cfg))
 	// Two steps reach it.
 	wf = fixtureHeader + svcBoth + "    steps:\n      - run: make it\n" + envBoth + "      - run: make it2\n" + envBoth
 	mk = ".PHONY: it it2\nit:\n\t./scripts/it.sh\nit2:\n\t./scripts/it.sh\n"
 	wantViolation(t, checkRepo(fixtureFS(wf, mk, files), cfg), "found 2")
-	// A job with no services asks nothing of any step.
-	wantClean(t, serviceFixture("", "", nil, nil))
+	// A job with no services and no step reaching the script asks nothing.
+	wantClean(t, fixtureRepo("build", ".PHONY: build\nbuild:\n\t@:\n", nil))
 }

@@ -174,6 +174,33 @@ func TestRepoCI(t *testing.T) {
 		}
 	})
 
+	// The endpoint variables the guard requires are the ones the script's env
+	// mode checks, in its own `for var in ...; do` line.
+	t.Run("the required endpoints are the script's own", func(t *testing.T) {
+		src, err := fs.ReadFile(root, cfg.integrationScript)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := regexp.MustCompile(`(?m)^\s*for var in ([A-Z_ ]+); do$`).FindStringSubmatch(string(src))
+		if m == nil {
+			t.Fatalf("%s: no `for var in ...; do` endpoint check found", cfg.integrationScript)
+		}
+		if got, want := strings.Fields(m[1]), cfg.integrationVars; strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("%s requires %v in env mode, the guard requires %v", cfg.integrationScript, got, want)
+		}
+	})
+
+	// The valkey service and its endpoint removed together: the script still
+	// needs VALKEY_ADDR in env mode, so the guard fails.
+	t.Run("a service removed with its endpoint", func(t *testing.T) {
+		m := realTree(t)
+		edit(t, m, cfg.workflow, "      valkey:\n        image: valkey/valkey\n        ports:\n          - 6379:6379\n        options: >-\n          --health-cmd \"valkey-cli ping\"\n          --health-interval 10s\n          --health-timeout 5s\n          --health-retries 5\n", "")
+		edit(t, m, cfg.workflow, "          VALKEY_ADDR: localhost:6379\n", "")
+		if vs := checkRepo(m, cfg); !violationsContain(vs, "does not set VALKEY_ADDR") {
+			t.Errorf("want the missing VALKEY_ADDR named, got %v", vs)
+		}
+	})
+
 	// Each case breaks the real tree in one way; the guard must name it. A
 	// case that stops failing means the scan went blind to that part.
 	for name, c := range map[string]struct {

@@ -24,7 +24,7 @@ make migrate-down                 # Roll back last migration
 make migrate-create NAME=<name>   # Create new migration pair
 make migrate-status               # Show current migration version
 make sqlc-generate                # Regenerate internal/db/ from db/queries/
-make sqlc-install                 # Download the pinned sqlc release (SQLC_VERSION in Makefile), verify its sha256 and install it to .local/bin
+make sqlc-install                 # Download the pinned sqlc release (SQLC_VERSION in Makefile) through scripts/fetch-verified.sh, which verifies its sha256, and install it to .local/bin
 make sqlc-check                   # Verify internal/db/ matches what sqlc generates (CI fails when internal/db is stale); fails if sqlc is not the pinned version
 
 # CSS
@@ -74,7 +74,7 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 |---|---|
 | `cmd/app` | Bootstrap: configuration, dependency wiring, background workers, HTTP startup and shutdown |
 | `cmd/migrate-test` | Test-database migrator: applies `db/migrations/*.up.sql` in order with pgx (no psql), refusing a database that is already migrated; used by `make test-integration` |
-| `scripts` | Go tests of `scripts/test-integration.sh` (its modes, run under `scripts/without-docker.sh`) and of `scripts/local-services.sh` (pinned, sha256-verified local Postgres and Valkey, no Docker; cached in `.local/cache`) |
+| `scripts` | Go tests of `scripts/test-integration.sh` (its modes, run under `scripts/without-docker.sh`), of `scripts/local-services.sh` (pinned, sha256-verified local Postgres and Valkey, no Docker; cached in `.local/cache`) and of `scripts/fetch-verified.sh`, the only downloader for anything a CI step reaches (sqlc-install, local services): it moves a file into place only after its sha256 matches. The non-CI `daisyui-install` and `pixi-install` targets still download on their own |
 | `internal/app` | `AuthService`, `UserService`, `RoomService`, `RaceService`, `QuickMatchService`, `FriendService`, `LeaderboardService`, `Concept2Service`, and `RunTokenCleanup` |
 | `internal/auth` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
 | `internal/concept2` | Concept2 Logbook OAuth and API client; AES-GCM token sealing |

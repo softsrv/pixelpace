@@ -18,8 +18,8 @@
 #   LOCAL_SERVICES_CACHE        archive and extraction cache (.local/cache)
 #   LOCAL_SERVICES_PG_PORT      Postgres port (random free loopback port)
 #   LOCAL_SERVICES_VALKEY_PORT  Valkey port (random free loopback port)
-#   LOCAL_SERVICES_DOWNLOAD_DEADLINE  seconds curl may spend retrying one
-#                               archive, Retry-After waits included (600)
+#   LOCAL_SERVICES_DOWNLOAD_DEADLINE  seconds the download of one archive may
+#                               spend retrying, Retry-After waits included (600)
 #   READY_ATTEMPTS, READY_INTERVAL  Valkey readiness loop (50 x 0.2s; each
 #                               probe is itself bounded by VALKEY_PROBE_SECONDS)
 #   TMPDIR                      where run directories pixelpace-it.* live
@@ -62,62 +62,16 @@ abs_dir() {
 }
 
 LOCAL_SERVICES_LIB_DIR="$(abs_dir "$(dirname "${BASH_SOURCE[0]}")")"
+# fetch_verified URL DEST SHA256 (exit 0 ok, 2 bad digest, 3 download failed,
+# 4 checksum mismatch) comes from the one verified-fetch helper.
+# shellcheck source=scripts/fetch-verified.sh
+source "$LOCAL_SERVICES_LIB_DIR/fetch-verified.sh"
 # The directory of the current run; set by start_local_services, read by
 # stop_local_services.
 LOCAL_SERVICES_RUN_DIR=""
 # The descriptor this shell holds on the run's run.lock while it launches a
 # service (run_lock_open); empty when none is open.
 LOCAL_SERVICES_LOCK_FD=""
-
-# --- download -----------------------------------------------------------------
-
-# fetch_verified URL DEST SHA256: leave DEST as a file whose sha256 is SHA256.
-# A cached DEST that matches is reused without a download; a cached DEST that
-# does not match is removed and fetched again. The download goes to a fresh
-# DEST.partial.* file that is moved into place only after its digest matches,
-# so a leftover partial file never counts as the archive and an unverified
-# file is never left at DEST.
-# Retries are bounded by LOCAL_SERVICES_DOWNLOAD_DEADLINE seconds (600): no
-# retry starts, and no Retry-After wait is honoured, past that budget, so one
-# download ends within the budget plus one transfer's --max-time.
-# Returns 0 ok, 3 download failed, 4 checksum mismatch (message on stderr names DEST).
-fetch_verified() {
-  local url="$1" dest="$2" want="$3" have partial status=0
-  local deadline="${LOCAL_SERVICES_DOWNLOAD_DEADLINE:-600}"
-  if [ -f "$dest" ]; then
-    have="$(sha256sum "$dest" | cut -d' ' -f1)"
-    if [ "$have" = "$want" ]; then
-      return 0
-    fi
-    echo "cached file $dest has sha256 $have, not $want; fetching it again" >&2
-    rm -f "$dest"
-  fi
-  mkdir -p "$(dirname "$dest")" || return 3
-  partial="$(mktemp "$dest.partial.XXXXXX")" || {
-    echo "download failed: cannot create a temporary file next to $dest" >&2
-    return 3
-  }
-  curl --fail --silent --show-error --location \
-    --connect-timeout 20 --max-time 300 --retry 2 --retry-max-time "$deadline" \
-    --output "$partial" "$url" || status=$?
-  if [ "$status" -ne 0 ]; then
-    rm -f "$partial"
-    echo "download failed: $url -> $dest (curl exit $status; retries are bounded by ${deadline}s)" >&2
-    return 3
-  fi
-  have="$(sha256sum "$partial" | cut -d' ' -f1)"
-  if [ "$have" != "$want" ]; then
-    rm -f "$partial"
-    echo "checksum mismatch for $dest: got $have, want $want (from $url); not using it" >&2
-    return 4
-  fi
-  mv -f "$partial" "$dest" || {
-    rm -f "$partial"
-    echo "download failed: cannot move the verified file into place at $dest" >&2
-    return 3
-  }
-  return 0
-}
 
 # --- host checks --------------------------------------------------------------
 

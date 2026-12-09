@@ -147,9 +147,10 @@ migrate-status:
 sqlc-generate:
 	$(SQLC) generate -f db/sqlc.yaml
 
-# Downloads the pinned release tarball, installs its sqlc only when the sha256
-# matches the pinned digest, and otherwise exits non-zero leaving
-# $(SQLC_INSTALL_DIR) untouched. curl's timeouts bound a dead or stalled host.
+# Downloads the pinned release tarball through scripts/fetch-verified.sh (the
+# one verified-fetch helper: it verifies the sha256 before the file reaches its
+# path and bounds a dead or stalled host), installs its sqlc only when that
+# succeeds, and otherwise exits non-zero leaving $(SQLC_INSTALL_DIR) untouched.
 sqlc-install:
 	@test -n "$(SQLC_SHA256)" || { \
 		echo "sqlc-install: no pinned sha256 for $(SQLC_OS)/$(SQLC_ARCH) in the Makefile" >&2; \
@@ -157,19 +158,7 @@ sqlc-install:
 	}
 	@tmp=$$(mktemp -d) || { echo "sqlc-install: mktemp failed" >&2; exit 1; }; \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	curl -fsSL --connect-timeout 20 --max-time 300 -o "$$tmp/sqlc.tar.gz" "$(SQLC_URL)" || { \
-		echo "sqlc-install: download of $(SQLC_URL) failed" >&2; \
-		exit 1; \
-	}; \
-	if command -v sha256sum >/dev/null 2>&1; then got=$$(sha256sum "$$tmp/sqlc.tar.gz"); else got=$$(shasum -a 256 "$$tmp/sqlc.tar.gz"); fi || { \
-		echo "sqlc-install: computing the sha256 failed" >&2; \
-		exit 1; \
-	}; \
-	got=$${got%% *}; \
-	if [ "$$got" != "$(SQLC_SHA256)" ]; then \
-		echo "sqlc-install: sha256 mismatch for $(SQLC_URL): got $$got, pinned $(SQLC_SHA256)" >&2; \
-		exit 1; \
-	fi; \
+	./scripts/fetch-verified.sh "$(SQLC_URL)" "$$tmp/sqlc.tar.gz" "$(SQLC_SHA256)" || exit 1; \
 	tar -xzf "$$tmp/sqlc.tar.gz" -C "$$tmp" sqlc || { echo "sqlc-install: no sqlc in the tarball" >&2; exit 1; }; \
 	mkdir -p "$(SQLC_INSTALL_DIR)" && \
 	install -m 755 "$$tmp/sqlc" "$(SQLC_INSTALL_DIR)/.sqlc.$$$$" && \

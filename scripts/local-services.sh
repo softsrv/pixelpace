@@ -145,16 +145,42 @@ free_port() {
   return 1
 }
 
-# run_dir_pids DIR: the pids, one per line, of this user's live processes that
-# refer to the run directory DIR: an argument naming DIR or a path under it
-# (/proc/<pid>/cmdline), or a working directory at or under it, deleted or not
-# (/proc/<pid>/cwd). The calling shell is left out. No pid is recorded
-# anywhere: every service of a run carries DIR from the moment it launches
-# (each is launched from a subshell that first changes into DIR, and the
-# exec'd program names DIR in its arguments), so an interrupted start leaves
-# nothing this scan cannot see.
+# run_base: the directory run directories pixelpace-it.* live in (TMPDIR, else
+# /tmp) as an absolute path, resolved once so no path built from it depends on
+# the working directory a launch later changes into.
+run_base() {
+  local base="${TMPDIR:-/tmp}"
+  (cd "$base" 2>/dev/null && pwd) || {
+    echo "Error: the run base TMPDIR=$base is not a directory" >&2
+    return 1
+  }
+}
+# is_service_exe PATH: PATH (a resolved /proc/<pid>/exe) is a binary this
+# library installs from a verified archive and launches: bin/postgres or
+# bin/pg_ctl of the pinned Postgres tree, or bin/valkey-server of the pinned
+# Valkey tree, in whichever cache the run used.
+is_service_exe() {
+  case "$1" in
+    */"postgres-${PG_VERSION}-${PG_JAR_SHA256:0:12}"/bin/postgres | \
+      */"postgres-${PG_VERSION}-${PG_JAR_SHA256:0:12}"/bin/pg_ctl | \
+      */"valkey-${VALKEY_VERSION}-${VALKEY_SHA256:0:12}"/bin/valkey-server) return 0 ;;
+  esac
+  return 1
+}
+
+# run_dir_pids DIR: the pids, one per line, of this user's live service
+# processes of the run directory DIR. A process qualifies only if both hold:
+#   (a) its executable (/proc/<pid>/exe) is_service_exe: a postgres, pg_ctl
+#       or valkey-server this library installed, never a shell, an editor or
+#       a `tail` a person runs on the run's files;
+#   (b) it refers to DIR: an argument naming DIR or a path under it
+#       (/proc/<pid>/cmdline), or a working directory at or under it, deleted
+#       or not (/proc/<pid>/cwd).
+# The calling shell is left out. A launch that has forked and not exec'd yet
+# fails (a), and is stopped by stop_run_dir removing DIR: the program it then
+# execs is given paths under DIR and cannot start without them.
 run_dir_pids() {
-  local dir="$1" real p pid link arg hit
+  local dir="$1" real p pid link arg hit exe
   local -A cwd_of=()
   local -a args
   # The kernel shows a working directory with symlinks resolved.
@@ -166,6 +192,8 @@ run_dir_pids() {
     pid="${p#/proc/}"
     [ "$pid" != "$$" ] && [ "$pid" != "$BASHPID" ] || continue
     [ -O "$p" ] || continue
+    exe="$(readlink "$p/exe" 2>/dev/null)" || continue
+    is_service_exe "${exe% (deleted)}" || continue
     hit=0
     case "${cwd_of[$pid]-}" in
       "$dir" | "$dir"/* | "$dir (deleted)" | "$real" | "$real"/* | "$real (deleted)") hit=1 ;;
@@ -249,9 +277,13 @@ stop_run_dir() {
       [ "$alive" -eq 0 ] && break
       sleep 0.1
     done
-    # Reap children of this shell so a zombie does not linger.
+    # Reap a child of this shell only once it is gone, so a zombie does not
+    # linger: a wait on a live child (stopped, or ignoring the signal) would
+    # block here and the next round's KILL would never come.
     for pid in ${signalled[@]+"${signalled[@]}"}; do
-      wait "$pid" 2>/dev/null || true
+      if ! pid_alive "$pid"; then
+        wait "$pid" 2>/dev/null || true
+      fi
     done
   done
   echo "Error: could not stop the processes of run directory $dir within $STOP_RUN_DIR_ROUNDS rounds; still running: $(run_dir_pids "$dir" | tr '\n' ' ')" >&2
@@ -273,7 +305,8 @@ stop_local_services() {
 # whose owner shell is alive is never touched. Returns 1 if a stale run could
 # not be stopped.
 sweep_stale_runs() {
-  local base="${TMPDIR:-/tmp}" dir owner_pid owner_start rc=0
+  local base dir owner_pid owner_start rc=0
+  base="$(run_base)" || return 1
   for dir in "$base"/pixelpace-it.*; do
     [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || continue
     owner_pid="" owner_start=""
@@ -347,7 +380,7 @@ valkey_answers() {
 # the run directory set so the caller's trap removes whatever was started.
 start_local_services() {
   local cache="${LOCAL_SERVICES_CACHE:-$LOCAL_SERVICES_LIB_DIR/../.local/cache}"
-  local base="${TMPDIR:-/tmp}" staging dir pg_port valkey_port pid
+  local base staging dir pg_port valkey_port pid
   local rc=0 attempts="${READY_ATTEMPTS:-50}" interval="${READY_INTERVAL:-0.2}" i ready
 
   require_supported_host || return 1
@@ -357,6 +390,9 @@ start_local_services() {
     return 1
   }
 
+  # Absolute from here on: every run path (data, logs, Valkey's --dir) is
+  # built from it and used after the launches below change directory.
+  base="$(run_base)" || return 1
   sweep_stale_runs || {
     echo "Error: an earlier run's local services could not be stopped (see above)" >&2
     return 1

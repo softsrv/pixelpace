@@ -853,14 +853,7 @@ func TestSweepStaleRuns(t *testing.T) {
 	live := startWrapper(t, tmp, "wait", false)
 	stale := startWrapper(t, tmp, "wait", false)
 
-	// A stale run directory that no process refers to, beside an unrelated
-	// live process of the same user: the sweep removes the directory and
-	// never signals the process.
-	unrelated := exec.Command("sleep", "120")
-	if err := unrelated.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = unrelated.Process.Kill(); _, _ = unrelated.Process.Wait() })
+	// A stale run directory that no process refers to: the sweep removes it.
 	decoy := filepath.Join(tmp, "pixelpace-it.decoy")
 	if err := os.Mkdir(decoy, 0o755); err != nil {
 		t.Fatal(err)
@@ -880,6 +873,27 @@ func TestSweepStaleRuns(t *testing.T) {
 		}
 	}
 
+	// Same-user processes that refer to the stale run but are not its
+	// services: one standing in the run directory, one following its
+	// postgres.log. The sweep stops the services and never signals these.
+	decoys := map[string]*exec.Cmd{
+		"standing in the stale run directory": exec.Command("sleep", "120"),
+		"following its postgres.log":          exec.Command("tail", "-f", filepath.Join(stale.dir, "postgres.log")),
+	}
+	decoys["standing in the stale run directory"].Dir = stale.dir
+	for name, c := range decoys {
+		if err := c.Start(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		t.Cleanup(func() { _ = c.Process.Kill(); _, _ = c.Process.Wait() })
+	}
+	time.Sleep(200 * time.Millisecond) // let each exec
+	for name, c := range decoys {
+		if left := procsReferring(t, stale.dir); !strings.Contains(strings.Join(left, "\n"), strconv.Itoa(c.Process.Pid)+" ") {
+			t.Fatalf("%s: the decoy does not refer to the stale run; the case proves nothing: %v", name, left)
+		}
+	}
+
 	next := startWrapper(t, tmp, "exit0", false)
 	waitDone(t, next)
 
@@ -894,8 +908,10 @@ func TestSweepStaleRuns(t *testing.T) {
 	if _, err := os.Stat(decoy); err == nil {
 		t.Error("the decoy run directory was not removed")
 	}
-	if !pidAlive(unrelated.Process.Pid) {
-		t.Error("an unrelated process that does not refer to the stale run was signalled")
+	for name, c := range decoys {
+		if !pidAlive(c.Process.Pid) {
+			t.Errorf("%s: a same-user process that is not a service of the stale run was signalled", name)
+		}
 	}
 	for _, p := range live.procs {
 		if !pidAlive(p.pid) {

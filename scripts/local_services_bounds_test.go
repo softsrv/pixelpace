@@ -1,6 +1,7 @@
 package scripts
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -130,13 +131,48 @@ func startIn(t *testing.T, dir, name string, args ...string) *exec.Cmd {
 	return c
 }
 
-// Findings pg-unrecorded-during-start and valkey-recorded-before-exec, the
-// class: cleanup finds a run's processes by the run directory each carries
-// from its launch (working directory, or an argument naming it), with no pid
-// recorded anywhere. Every form a launched process can be in is stopped,
-// whatever signal it ignores; an unrelated process is never signalled; the
-// directory goes only once nothing refers to it, and a spent bound fails by
-// name.
+// fakeServiceExe copies the program src (looked up on PATH) to bin/NAME of
+// the pinned tree KIND ("pg" or "valkey") under a fresh cache, so a process
+// started from it has the /proc/<pid>/exe of a service this library
+// installs, whatever it does. A copy, not a link: the kernel resolves links.
+func fakeServiceExe(t *testing.T, kind, name, src string) string {
+	t.Helper()
+	r := runBash(t, `case "$KIND" in
+  pg) echo "postgres-${PG_VERSION}-${PG_JAR_SHA256:0:12}" ;;
+  valkey) echo "valkey-${VALKEY_VERSION}-${VALKEY_SHA256:0:12}" ;;
+esac`, "KIND="+kind)
+	tree := strings.TrimSpace(r.stdout)
+	if r.exit != 0 || tree == "" {
+		t.Fatalf("no pinned tree for %q: %s", kind, r.stderr)
+	}
+	from, err := exec.LookPath(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), tree, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(bin, name)
+	if err := os.WriteFile(p, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Findings pg-unrecorded-during-start, valkey-recorded-before-exec and
+// run-path-is-not-process-identity, the class: cleanup signals a process only
+// if it runs a service binary this library installs (postgres, pg_ctl,
+// valkey-server of the pinned trees) AND refers to the run directory (working
+// directory, or an argument naming it). Every form a service can be in is
+// stopped, whatever signal it ignores; a same-user process that refers to the
+// run but runs anything else, or a service of another directory, is never
+// signalled; the directory goes only once no service refers to it, and a
+// spent bound fails by name.
 func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
 	requireLinuxProc(t)
 	base := t.TempDir()
@@ -144,38 +180,49 @@ func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "pgdata"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	killReferring(t, dir)
-	forms := map[string]*exec.Cmd{
-		// A child forked by the launch that has not reached exec yet.
-		"standing in the run directory": startIn(t, dir, "sleep", "120"),
-		// A postmaster's children: their cwd is pgdata, their title rewritten.
-		"standing in a subdirectory": startIn(t, filepath.Join(dir, "pgdata"), "sleep", "120"),
-		// Valkey started under a name inside the run directory.
-		"naming the run in its arguments": startIn(t, base, "bash", "-c", `exec -a "$0" sleep 120`, dir+"/valkey-server"),
-		// A process that ignores TERM is KILLed by a later round.
-		"ignoring TERM": startIn(t, dir, "bash", "-c", `trap "" TERM; while :; do sleep 0.2; done`),
+	if err := os.WriteFile(filepath.Join(dir, "postgres.log"), []byte("log\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	// Another directory whose name only starts with the run's.
-	unrelated := startIn(t, base, "bash", "-c", `exec -a "$0" sleep 120`, dir+"x/valkey-server")
+	killReferring(t, dir)
+	postgres := fakeServiceExe(t, "pg", "postgres", "sleep")
+	pgCtl := fakeServiceExe(t, "pg", "pg_ctl", "bash")
+	valkey := fakeServiceExe(t, "valkey", "valkey-server", "bash")
+	services := map[string]*exec.Cmd{
+		// A postmaster standing in the run directory.
+		"postgres standing in the run directory": startIn(t, dir, postgres, "120"),
+		// A postmaster's children: their cwd is pgdata, their title rewritten.
+		"postgres standing in a subdirectory": startIn(t, filepath.Join(dir, "pgdata"), postgres, "120"),
+		// Valkey started under a name inside the run directory, cwd elsewhere.
+		"valkey naming the run in its arguments": startIn(t, base, valkey, "-c", `while :; do sleep 0.2; done`, dir+"/valkey-server"),
+		// A service that ignores TERM is KILLed by a later round.
+		"pg_ctl ignoring TERM": startIn(t, dir, pgCtl, "-c", `trap "" TERM; while :; do sleep 0.2; done`),
+	}
+	notServices := map[string]*exec.Cmd{
+		// Same-user processes that refer to the run but run no service binary.
+		"a sleep standing in the run directory": startIn(t, dir, "sleep", "120"),
+		"a tail following postgres.log":         startIn(t, base, "tail", "-f", filepath.Join(dir, "postgres.log")),
+		"a shell naming the run in arguments":   startIn(t, base, "bash", "-c", `exec -a "$0" sleep 120`, dir+"/valkey-server"),
+		// A service binary of another directory whose name only starts with the run's.
+		"a service of a look-alike directory": startIn(t, base, valkey, "-c", `while :; do sleep 0.2; done`, dir+"x/valkey-server"),
+	}
 	time.Sleep(300 * time.Millisecond) // let each exec
 
 	r := runBash(t, `stop_run_dir "$DIR"`, "DIR="+dir)
 	if r.exit != 0 {
 		t.Fatalf("exit = %d, stderr: %s", r.exit, r.stderr)
 	}
-	for name, c := range forms {
+	for name, c := range services {
 		if !waitGone(c, 10*time.Second) {
 			t.Errorf("%s: pid %d still runs after stop_run_dir", name, c.Process.Pid)
 		}
 	}
-	if left := procsReferring(t, dir+"/"); len(left) != 0 {
-		t.Errorf("processes still refer to the run: %v", left)
-	}
 	if _, err := os.Stat(dir); err == nil {
 		t.Error("the run directory was not removed")
 	}
-	if !pidAlive(unrelated.Process.Pid) {
-		t.Error("a process that does not refer to the run was signalled")
+	for name, c := range notServices {
+		if !pidAlive(c.Process.Pid) {
+			t.Errorf("%s: pid %d is not a service of the run and was signalled", name, c.Process.Pid)
+		}
 	}
 
 	t.Run("a spent bound fails by name and keeps the directory", func(t *testing.T) {
@@ -184,7 +231,7 @@ func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 		killReferring(t, d)
-		stuck := startIn(t, d, "bash", "-c", `trap "" TERM; while :; do sleep 0.2; done`)
+		stuck := startIn(t, d, pgCtl, "-c", `trap "" TERM; while :; do sleep 0.2; done`)
 		time.Sleep(200 * time.Millisecond)
 		r := runBash(t, `STOP_RUN_DIR_ROUNDS=1; stop_run_dir "$DIR"`, "DIR="+d)
 		if r.exit == 0 {
@@ -200,6 +247,66 @@ func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
 			t.Error("the stand-in died; the case proves nothing")
 		}
 	})
+}
+
+// Finding cleanup-wait-before-escalation, the class: stop_run_dir never
+// blocks in wait on a live child of the shell doing cleanup. The cleaning
+// shell itself launches each service as its own direct child (as
+// start_local_services launches Valkey), then one is stopped (SIGSTOP: TERM
+// stays pending) or ignores TERM. Cleanup must KILL and reap each within the
+// shutdown budget (round 1's 10s wait, then round 2's KILL).
+func TestStopRunDirKillsAndReapsOwnLiveChildren(t *testing.T) {
+	requireLinuxProc(t)
+	valkey := fakeServiceExe(t, "valkey", "valkey-server", "bash")
+	for _, form := range []string{"stopped with SIGSTOP", "ignoring TERM"} {
+		t.Run(form, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "pixelpace-it.own")
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			killReferring(t, dir)
+			script := `cd "$DIR" || exit 1
+"$VALKEY" -c 'trap "" TERM; while :; do sleep 0.2; done' "$DIR/valkey-server" >/dev/null 2>&1 </dev/null &
+pid=$!
+cd / || exit 1
+sleep 0.3
+if [ "$FORM" = "stopped with SIGSTOP" ]; then kill -STOP "$pid"; fi
+echo "CHILD $pid"
+stop_run_dir "$DIR"; rc=$?
+if [ -e "/proc/$pid" ]; then echo "LEFT $pid"; fi
+exit "$rc"`
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "-c", `source "$LIB"; `+script)
+			cmd.Env = libEnv("LIB="+libPath(t), "DIR="+dir, "VALKEY="+valkey, "FORM="+form)
+			var out, errb strings.Builder
+			cmd.Stdout, cmd.Stderr = &out, &errb
+			// A killed shell's child may still hold the output pipes: stop
+			// waiting for them so a blocked cleanup fails instead of hanging.
+			cmd.WaitDelay = 2 * time.Second
+			start := time.Now()
+			err := cmd.Run()
+			took := time.Since(start)
+			if ctx.Err() != nil {
+				t.Fatalf("cleanup blocked past 45s on its own live child (the shutdown budget is 6 rounds of 10s, the escalation comes in round 2): %s", out.String())
+			}
+			if err != nil {
+				t.Fatalf("stop_run_dir failed: %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errb.String())
+			}
+			if !strings.Contains(out.String(), "CHILD ") {
+				t.Fatalf("the child was not started: %s %s", out.String(), errb.String())
+			}
+			if strings.Contains(out.String(), "LEFT ") {
+				t.Errorf("the child is still present (alive or an unreaped zombie): %s", out.String())
+			}
+			if took > 30*time.Second {
+				t.Errorf("cleanup took %s; KILL must follow round 1's 10s wait", took)
+			}
+			if _, err := os.Stat(dir); err == nil {
+				t.Error("the run directory was not removed")
+			}
+		})
+	}
 }
 
 // slowCache builds a cache of the real pinned archives and extracted trees in

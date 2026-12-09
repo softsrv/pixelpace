@@ -257,50 +257,179 @@ func runsBareMake(line string) bool {
 // lookups are wrappers that only look a command up; they do not run it.
 var lookups = set("command", "which", "type")
 
-// isCommentLine reports a shell comment line.
-func isCommentLine(l string) bool { return strings.HasPrefix(strings.TrimSpace(l), "#") }
-
-// codeLines returns the logical commands of a shell text with the 1-based
-// number of each one's first physical line: a line ending in a backslash is
-// joined with the next one (the shell removes the backslash-newline pair),
-// so a command wrapped over several lines (`go \` / `  install ./x`) is read
-// whole by every scan. A comment line is skipped, and it never continues: a
-// backslash at the end of a comment is part of the comment.
-func codeLines(src string) (lines []string, numbers []int) {
-	var cur strings.Builder
-	first := 0
-	for i, l := range strings.Split(src, "\n") {
-		if cur.Len() == 0 && first == 0 {
-			if isCommentLine(l) {
-				continue
-			}
-			first = i + 1
-		}
-		if continues(l) {
-			cur.WriteString(l[:len(l)-1])
-			continue
-		}
-		cur.WriteString(l)
-		lines = append(lines, cur.String())
-		numbers = append(numbers, first)
-		cur.Reset()
-		first = 0
-	}
-	if first != 0 {
-		lines = append(lines, cur.String())
-		numbers = append(numbers, first)
-	}
-	return lines, numbers
+// shellCommand is one logical command of a shell text: its text, with
+// comments removed and backslash-newline continuations joined, and the
+// 1-based number of the physical line it starts on.
+type shellCommand struct {
+	text string
+	line int
 }
 
-// continues reports whether a physical line ends in an unescaped backslash,
-// which joins it to the next line.
-func continues(l string) bool {
-	n := 0
-	for n < len(l) && l[len(l)-1-n] == '\\' {
-		n++
+// shellMeta are the bytes that end a shell word; a `#` right after one (or at
+// the start of a command) begins a comment.
+const shellMeta = " \t\n;&|()<>"
+
+// shellCommands is the one splitter every scan of shell text uses (the
+// psql/pg_isready/docker scan, the bare-make check, the fetch scan, and the
+// recognition of the integration step), for a script and for what Make's
+// dry-run prints alike. It follows the shell's own rules:
+//   - a `#` at the start of a word, outside quotes, begins a comment that ends
+//     at the physical newline, whatever the comment ends with: a trailing
+//     backslash in a comment continues nothing, so the next line is its own
+//     command (`echo ready # check\` / `psql -c x` runs psql);
+//   - outside quotes, and inside double quotes, a backslash-newline pair is
+//     removed, joining the two lines into one word or command; inside single
+//     quotes it is literal;
+//   - a newline inside quotes stays inside the command, and a newline outside
+//     quotes ends it;
+//   - the body of a here-document (`<<WORD`, `<<-WORD`, `<<'WORD'`) is read
+//     line by line up to its delimiter, each non-blank, non-comment body line
+//     returned as its own command, so text a heredoc writes is still scanned
+//     and an apostrophe in it never opens a quote. A `<<<` here-string is not
+//     a heredoc.
+//
+// A quote never closed is returned as a problem: the scan cannot know where
+// the command ends, and fails closed rather than read the rest as one word.
+// Statement separators (; && || |) inside a command are left to shellTokens.
+func shellCommands(src string) (cmds []shellCommand, problem string) {
+	type heredoc struct {
+		delim string
+		strip bool
 	}
-	return n%2 == 1
+	var (
+		cur       strings.Builder
+		first     int
+		line      = 1
+		quote     byte
+		quoteLine int
+		last      byte = '\n'
+		pending   []heredoc
+	)
+	write := func(c byte) {
+		if first == 0 && c != ' ' && c != '\t' {
+			first = line
+		}
+		cur.WriteByte(c)
+		last = c
+	}
+	emit := func() {
+		if t := cur.String(); strings.TrimSpace(t) != "" {
+			cmds = append(cmds, shellCommand{text: t, line: first})
+		}
+		cur.Reset()
+		first = 0
+		last = '\n'
+	}
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		switch {
+		case quote == '\'':
+			write(c)
+			if c == '\'' {
+				quote = 0
+			} else if c == '\n' {
+				line++
+			}
+		case quote == '"':
+			if c == '\\' && i+1 < len(src) {
+				i++
+				if src[i] == '\n' {
+					line++
+					continue
+				}
+				write(c)
+				write(src[i])
+				continue
+			}
+			write(c)
+			if c == '"' {
+				quote = 0
+			} else if c == '\n' {
+				line++
+			}
+		case c == '\\':
+			if i+1 < len(src) && src[i+1] == '\n' {
+				i++
+				line++
+				continue
+			}
+			write(c)
+			if i+1 < len(src) {
+				i++
+				write(src[i])
+			}
+		case c == '\'' || c == '"':
+			quote, quoteLine = c, line
+			write(c)
+		case c == '#' && strings.IndexByte(shellMeta, last) >= 0:
+			if j := strings.IndexByte(src[i:], '\n'); j < 0 {
+				i = len(src)
+			} else {
+				i += j - 1
+			}
+		case c == '<' && strings.HasPrefix(src[i:], "<<<"):
+			write('<')
+			write('<')
+			write('<')
+			i += 2
+		case c == '<' && strings.HasPrefix(src[i:], "<<"):
+			k := i + 2
+			strip := k < len(src) && src[k] == '-'
+			if strip {
+				k++
+			}
+			for k < len(src) && (src[k] == ' ' || src[k] == '\t') {
+				k++
+			}
+			var delim strings.Builder
+			for k < len(src) && strings.IndexByte(shellMeta, src[k]) < 0 {
+				if src[k] != '\'' && src[k] != '"' && src[k] != '\\' {
+					delim.WriteByte(src[k])
+				}
+				k++
+			}
+			for _, b := range []byte(src[i:k]) {
+				write(b)
+			}
+			i = k - 1
+			if delim.Len() > 0 {
+				pending = append(pending, heredoc{delim.String(), strip})
+			}
+		case c == '\n':
+			emit()
+			line++
+			for _, h := range pending {
+				for i+1 < len(src) {
+					rest := src[i+1:]
+					l := rest
+					if j := strings.IndexByte(rest, '\n'); j >= 0 {
+						l = rest[:j]
+					}
+					i += len(l) + 1
+					no := line
+					line++
+					check := l
+					if h.strip {
+						check = strings.TrimLeft(l, "\t")
+					}
+					if check == h.delim {
+						break
+					}
+					if t := strings.TrimSpace(l); t != "" && !strings.HasPrefix(t, "#") {
+						cmds = append(cmds, shellCommand{text: l, line: no})
+					}
+				}
+			}
+			pending = nil
+		default:
+			write(c)
+		}
+	}
+	if quote != 0 {
+		problem = fmt.Sprintf("line %d: a %c quote is never closed, so where its command ends cannot be read", quoteLine, quote)
+	}
+	emit()
+	return cmds, problem
 }
 
 // matchClose returns the index of the bracket closing the one at s[open].
@@ -372,10 +501,13 @@ func scanTools(fsys fs.FS, j *job, texts map[int]string) []string {
 	}
 	sort.Ints(idx)
 	for _, i := range idx {
-		lines, numbers := codeLines(texts[i])
-		for k, line := range lines {
-			for _, t := range toolsRun(line, allTools) {
-				out = append(out, fmt.Sprintf("%s: Make's dry-run line %d runs %s (%s): CI's make steps must not need it in the runner", stepName(j.steps[i-1]), numbers[k], t, strings.TrimSpace(line)))
+		cmds, problem := shellCommands(texts[i])
+		if problem != "" {
+			out = append(out, fmt.Sprintf("%s: Make's dry-run text: %s", stepName(j.steps[i-1]), problem))
+		}
+		for _, c := range cmds {
+			for _, t := range toolsRun(c.text, allTools) {
+				out = append(out, fmt.Sprintf("%s: Make's dry-run line %d runs %s (%s): CI's make steps must not need it in the runner", stepName(j.steps[i-1]), c.line, t, strings.TrimSpace(c.text)))
 			}
 		}
 	}
@@ -394,24 +526,27 @@ func scanTools(fsys fs.FS, j *job, texts map[int]string) []string {
 		for _, pr := range problems {
 			out = append(out, p+": "+pr)
 		}
-		lines, numbers := codeLines(src)
-		for k, l := range lines {
-			if runsBareMake(l) {
-				out = append(out, fmt.Sprintf("%s:%d runs a bare `make`, a recursion the guard's dry-run does not follow", p, numbers[k]))
+		cmds, problem := shellCommands(src)
+		if problem != "" {
+			out = append(out, p+": "+problem)
+		}
+		for _, c := range cmds {
+			if runsBareMake(c.text) {
+				out = append(out, fmt.Sprintf("%s:%d runs a bare `make`, a recursion the guard's dry-run does not follow", p, c.line))
 			}
 			if p == denyWrapper {
 				continue
 			}
 			tools := allTools
-			if inBlocks(blocks, numbers[k]) {
+			if inBlocks(blocks, c.line) {
 				tools = hostPgTools
 			}
-			for _, t := range toolsRun(l, tools) {
+			for _, t := range toolsRun(c.text, tools) {
 				where := "outside a marked docker-mode block"
 				if hostPgTools[t] {
 					where = "(never allowed, in a docker-mode block or not)"
 				}
-				out = append(out, fmt.Sprintf("%s:%d runs %s %s", p, numbers[k], t, where))
+				out = append(out, fmt.Sprintf("%s:%d runs %s %s", p, c.line, t, where))
 			}
 		}
 	}

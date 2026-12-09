@@ -239,10 +239,13 @@ func integrationStep(texts map[int]string, cfg config) []int {
 	return idx
 }
 
-// namesScript reports whether any word of the shell text has the base name base.
+// namesScript reports whether any word of the shell text, split into
+// commands by shellCommands (so a path wrapped by a backslash-newline is one
+// word, as the shell reads it), has the base name base.
 func namesScript(text, base string) bool {
-	for _, line := range strings.Split(text, "\n") {
-		for _, st := range shellTokens(line) {
+	cmds, _ := shellCommands(text) // an unclosed quote is reported by scanTools
+	for _, c := range cmds {
+		for _, st := range shellTokens(c.text) {
 			for _, w := range st {
 				if path.Base(unquote(w)) == base {
 					return true

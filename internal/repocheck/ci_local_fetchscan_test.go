@@ -98,9 +98,13 @@ func urlShapeOK(words []string, i int) bool {
 // where:LINE.
 func scanFetchText(where, src string) []string {
 	var out []string
-	lines, numbers := codeLines(src)
-	for k, line := range lines {
-		at := fmt.Sprintf("%s:%d", where, numbers[k])
+	cmds, problem := shellCommands(src)
+	if problem != "" {
+		out = append(out, fmt.Sprintf("%s: %s; the fetch scan cannot read it", where, problem))
+	}
+	for _, c := range cmds {
+		line := c.text
+		at := fmt.Sprintf("%s:%d", where, c.line)
 		bad := func(format string, a ...any) {
 			out = append(out, fmt.Sprintf("%s downloads outside %s: %s (%s)", at, fetchHelper, fmt.Sprintf(format, a...), strings.TrimSpace(line)))
 		}

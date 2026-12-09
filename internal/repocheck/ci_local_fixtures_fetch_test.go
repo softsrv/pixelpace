@@ -89,11 +89,80 @@ func TestScansJoinContinuedCommands(t *testing.T) {
 	wantClean(t, scriptsRepo(map[string]string{"tools/ok.sh": "# go \\\necho install\necho a\\\\\necho done\n"}))
 }
 
-func TestCodeLinesJoinsContinuations(t *testing.T) {
-	lines, numbers := codeLines("a \\\nb\n# c \\\nd\ne\\\\\nf \\\n")
-	got := strings.Join(lines, "|")
-	if got != "a b|d|e\\\\|f " || fmt.Sprint(numbers) != "[1 4 5 6]" {
-		t.Fatalf("codeLines = %q %v", got, numbers)
+// Claims 4.2, 4.3 and 4.5: a comment ends at the physical newline, so a
+// backslash ending an inline comment continues nothing and the next line is
+// its own command, seen by every scan; a backslash-newline inside a word
+// joins it, so a wrapped script path is still the integration script.
+func TestScansEndCommentsAtTheNewline(t *testing.T) {
+	for _, tc := range []struct{ name, file, src, want string }{
+		{"psql after an inline comment ending in a backslash", "tools/db.sh", "echo ready # check\\\npsql -c x\n", "tools/db.sh:2 runs psql"},
+		{"docker after an inline comment ending in a backslash", "tools/db.sh", "x=1 # a\\\ndocker run x\n", "tools/db.sh:2 runs docker outside"},
+		{"bare make after an inline comment ending in a backslash", "tools/db.sh", "true # a\\\nmake hidden\n", "tools/db.sh:2 runs a bare `make`"},
+		{"go install after an inline comment ending in a backslash", "tools/setup.sh", "echo ready # check\\\ngo install ./cmd/tool\n", "tools/setup.sh:2 " + fetchViolation + ": runs go install"},
+		{"curl after an inline comment ending in a backslash", "tools/setup.sh", "echo a # b\\\ncurl -o x y\n", "tools/setup.sh:2 " + fetchViolation + ": runs curl"},
+		{"an unclosed quote", "tools/setup.sh", "echo \"a\npsql -c x\n", "quote is never closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantViolation(t, scriptsRepo(map[string]string{tc.file: tc.src}), tc.want)
+		})
+	}
+	for _, tc := range []struct{ name, mk, want string }{
+		{"psql after an inline comment in a recipe", "it:\n\t@true # check\\\n\tpsql -c x\n", "runs psql"},
+		{"go install after an inline comment in a recipe", "it:\n\t@true # check\\\n\tgo install ./cmd/tool\n", fetchViolation + ": runs go install"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantViolation(t, fixtureRepo("it", tc.mk, nil), tc.want)
+		})
+	}
+	// Text in a heredoc body is still scanned, and an apostrophe in it opens
+	// no quote.
+	wantViolation(t, scriptsRepo(map[string]string{"tools/gen.sh": "cat >x <<EOF\nit's\nEOF\npsql -c x\n"}), "tools/gen.sh:4 runs psql")
+	// A # inside a word, a quote or ${x#y} is not a comment.
+	wantClean(t, scriptsRepo(map[string]string{"tools/ok.sh": "a=\"x # y\"\nb=${a#x}\necho c#d\n"}))
+}
+
+// Claim 4.5: an integration script path wrapped by a backslash-newline is
+// still the integration script, as the shell reads it, so a step reaching it
+// with no services and no endpoints declared fails endpoint validation.
+func TestIntegrationStepFoundThroughAContinuedPath(t *testing.T) {
+	wf := fixtureHeader + "    steps:\n      - run: make it\n"
+	mk := ".PHONY: it\nit:\n\t./scripts/\\\nit.sh\n"
+	cfg := fixtureConfig()
+	cfg.uses = nil
+	cfg.providers = map[string]provider{}
+	cfg.integrationScript = "scripts/it.sh"
+	cfg.integrationVars = []string{"DB_URL", "CACHE_ADDR"}
+	files := map[string]string{"scripts/it.sh": "x=1\n"}
+	wantViolation(t, checkRepo(fixtureFS(wf, mk, files), cfg), "does not set DB_URL")
+	if !namesScript("./scripts/\\\nit.sh\n", "it.sh") || !namesScript("a # b\\\n./scripts/it.sh\n", "it.sh") {
+		t.Fatal("namesScript must read a continued path, and a line after a comment, as the shell does")
+	}
+	if namesScript("echo hi # ./scripts/it.sh\n", "it.sh") {
+		t.Fatal("a script path in a comment is not a run of it")
+	}
+}
+
+func TestShellCommandsFollowsTheShellsRules(t *testing.T) {
+	for _, tc := range []struct{ src, want string }{
+		{"a \\\nb\n# c \\\nd\ne\\\\\nf \\\n", "1:a b|4:d|5:e\\\\|6:f "},
+		{"echo ready # check\\\npsql -c x\n", "1:echo ready |2:psql -c x"},
+		{"echo 'a\\\nb'\nc\n", "1:echo 'a\\\nb'|3:c"},
+		{"echo \"a\\\nb\"\nc\n", "1:echo \"ab\"|3:c"},
+		{"echo \"x # y\" # z\n", "1:echo \"x # y\" "},
+		{"cat <<-'E'\n\tit's\n\t# c\n\tE\nx\n", "1:cat <<-'E'|2:\tit's|5:x"},
+		{"a <<< \"$b\"\nc\n", "1:a <<< \"$b\"|2:c"},
+	} {
+		cmds, problem := shellCommands(tc.src)
+		var got []string
+		for _, c := range cmds {
+			got = append(got, fmt.Sprintf("%d:%s", c.line, c.text))
+		}
+		if strings.Join(got, "|") != tc.want || problem != "" {
+			t.Errorf("shellCommands(%q) = %q (%s), want %q", tc.src, strings.Join(got, "|"), problem, tc.want)
+		}
+	}
+	if _, problem := shellCommands("echo 'a\n"); problem == "" {
+		t.Error("an unclosed quote must be a problem")
 	}
 }
 

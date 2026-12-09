@@ -162,10 +162,13 @@ func dryRun(fsys fs.FS, targets []string, env map[string]string) (text string, p
 		texts = append(texts, out)
 	}
 	text = strings.Join(texts, "\n")
-	lines, numbers := codeLines(text)
-	for k, line := range lines {
-		if runsBareMake(line) {
-			problems = append(problems, fmt.Sprintf("%s: dry-run line %d runs a bare `make` (%s); recursion must use $(MAKE), which the dry-run follows", what, numbers[k], strings.TrimSpace(line)))
+	cmds, problem := shellCommands(text)
+	if problem != "" {
+		problems = append(problems, fmt.Sprintf("%s: the dry-run text: %s", what, problem))
+	}
+	for _, c := range cmds {
+		if runsBareMake(c.text) {
+			problems = append(problems, fmt.Sprintf("%s: dry-run line %d runs a bare `make` (%s); recursion must use $(MAKE), which the dry-run follows", what, c.line, strings.TrimSpace(c.text)))
 		}
 	}
 	return text, problems
@@ -283,6 +286,17 @@ func copyTree(fsys fs.FS, dst string) error {
 // came from or whether the runner defines it, which the guard cannot
 // reproduce from the step's declared env; each fails closed.
 var unreproducible = []string{"$(origin ", "${origin ", "$(flavor ", "${flavor ", "$(value ", "${value "}
+
+// continues reports whether a physical Makefile line ends in an unescaped
+// backslash, which Make joins to the next line. (Make's rule, used only for
+// the Makefile's own directives; shell text is split by shellCommands.)
+func continues(l string) bool {
+	n := 0
+	for n < len(l) && l[len(l)-1-n] == '\\' {
+		n++
+	}
+	return n%2 == 1
+}
 
 // makeLines returns the Makefile's logical lines with the 1-based number of
 // each one's first physical line: Make joins a line ending in a backslash with

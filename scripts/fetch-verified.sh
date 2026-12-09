@@ -19,7 +19,10 @@
 # DEST is removed), 3 download failed (its stderr line starts with
 # "download failed:", or names a DEST it cannot clear), 4 checksum mismatch.
 # On every non-zero exit no file is left at DEST (a directory at DEST is
-# refused and left alone).
+# refused and left alone). That absence assumes DEST's directory is writable:
+# when a file at DEST cannot be removed, the helper says so on stderr ("cannot
+# remove the unverified file at DEST") and fails, and the file it names is
+# unverified and must not be used.
 
 # _fetch_verified_sha256 FILE: print FILE's sha256 (sha256sum, else
 # `shasum -a 256`, so macOS works). Fails, with a message, when neither tool

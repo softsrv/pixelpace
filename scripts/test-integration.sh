@@ -4,14 +4,26 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Where the services come from, chosen by IT_SERVICES (unset means docker):
-#   docker  start Postgres and Valkey containers for this run, as before.
+# The pinned, sha256-verified local Postgres and Valkey (functions only).
+# shellcheck source=scripts/local-services.sh
+source "$REPO_ROOT/scripts/local-services.sh"
+
+# Where the services come from, chosen by IT_SERVICES:
+#   docker  start Postgres and Valkey containers for this run; a Docker that
+#           is not reachable is an error.
+#   local   start the pinned local Postgres and Valkey binaries (no Docker;
+#           linux/x86_64, non-root; see scripts/local-services.sh).
 #   env     use the TEST_DATABASE_URL and VALKEY_ADDR given (CI's service
 #           containers). Nothing else is started, so no docker, psql or
 #           GNU timeout is needed.
-IT_SERVICES="${IT_SERVICES-docker}"
+#   unset   docker when `docker info` succeeds, else local.
+AUTO_MODE=0
+if [ -z "${IT_SERVICES+set}" ]; then
+  AUTO_MODE=1
+  IT_SERVICES=docker
+fi
 case "$IT_SERVICES" in
-  docker) ;;
+  docker | local) ;;
   env)
     for var in TEST_DATABASE_URL VALKEY_ADDR; do
       if [ -z "${!var:-}" ]; then
@@ -21,7 +33,7 @@ case "$IT_SERVICES" in
     done
     ;;
   *)
-    echo "Error: IT_SERVICES=${IT_SERVICES} is not valid; use env or docker (unset means docker)" >&2
+    echo "Error: IT_SERVICES=${IT_SERVICES} is not valid; use env, docker or local (unset means docker when it is reachable, else local)" >&2
     exit 2
     ;;
 esac
@@ -47,6 +59,9 @@ TIMEOUT_BIN=""
 cleanup() {
   local rc=$? clean=0
   trap - EXIT INT TERM HUP
+  if [ "$IT_SERVICES" = local ]; then
+    stop_local_services
+  fi
   if [ "$IT_SERVICES" = docker ]; then
     remove_run_containers || clean=1
     if [ "$DOCKER_RUN_INCOMPLETE" -eq 1 ]; then
@@ -107,16 +122,24 @@ remove_run_containers() {
   return 0
 }
 
-# start_docker_services: start both containers, wait until they answer, and
-# export TEST_DATABASE_URL and VALKEY_ADDR for the migrator and go test.
-start_docker_services() {
-  # Every docker call runs under a time limit so a stalled registry or a wedged
-  # daemon fails the run with a named step instead of hanging it.
+# resolve_timeout_bin: set TIMEOUT_BIN to GNU timeout or gtimeout, else "".
+resolve_timeout_bin() {
   if command -v timeout >/dev/null 2>&1; then
     TIMEOUT_BIN=timeout
   elif command -v gtimeout >/dev/null 2>&1; then
     TIMEOUT_BIN=gtimeout
   else
+    TIMEOUT_BIN=""
+  fi
+}
+
+# start_docker_services: start both containers, wait until they answer, and
+# export TEST_DATABASE_URL and VALKEY_ADDR for the migrator and go test.
+start_docker_services() {
+  # Every docker call runs under a time limit so a stalled registry or a wedged
+  # daemon fails the run with a named step instead of hanging it.
+  resolve_timeout_bin
+  if [ -z "$TIMEOUT_BIN" ]; then
     echo "Error: GNU coreutils 'timeout' (or 'gtimeout') is required to bound service calls; install GNU coreutils" >&2
     exit 1
   fi
@@ -261,14 +284,29 @@ start_docker_services() {
   export VALKEY_ADDR="127.0.0.1:${VALKEY_PORT}"
 }
 
-if [ "$IT_SERVICES" = docker ]; then
-  start_docker_services
+# IT_SERVICES unset: use Docker when it answers, else the local binaries. The
+# probe needs a time limit; without timeout/gtimeout Docker cannot be probed
+# safely, so the local binaries are used.
+if [ "$AUTO_MODE" -eq 1 ]; then
+  resolve_timeout_bin
+  if [ -z "$TIMEOUT_BIN" ] || ! run_bounded 15 "docker info" docker info >/dev/null 2>&1; then
+    IT_SERVICES=local
+    echo "Docker is not reachable: starting local Postgres and Valkey (IT_SERVICES=docker requires Docker)" >&2
+  fi
 fi
 
-# Both modes apply the migrations the same way, to the URL in the environment
-# (the one given in env mode, the container's in docker mode), and stop on the
+if [ "$IT_SERVICES" = docker ]; then
+  start_docker_services
+elif [ "$IT_SERVICES" = local ]; then
+  # In the main shell, never in $(...): the pids it records must stay known to
+  # the cleanup trap. Its status (3 = download failed, 4 = checksum) is kept.
+  start_local_services || exit $?
+fi
+
+# Every mode applies the migrations the same way, to the URL in the environment
+# (the one given in env mode, the container's or local server's otherwise), and stop on the
 # first failure. The migrator refuses a database that is already migrated: each
-# run needs a fresh, disposable database (docker mode makes one; in env mode
+# run needs a fresh, disposable database (docker and local modes make one; in env mode
 # the caller supplies one).
 if ! go run ./cmd/migrate-test -timeout "${MIGRATION_TIMEOUT}s"; then
   echo "Error: applying migrations failed" >&2

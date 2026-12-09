@@ -276,10 +276,11 @@ func TestIntegrationScriptRefusesBadInput(t *testing.T) {
 	}
 }
 
-// Claim 2.8: unset IT_SERVICES means docker mode. Docker is denied here, so
-// the run stops at the docker gate (it names Docker) and never reaches go.
-func TestIntegrationScriptDefaultsToDocker(t *testing.T) {
-	r := runScript(t, []string{"TEST_DATABASE_URL=postgres://u:p@h:1/x", "VALKEY_ADDR=v:1"})
+// Claim 2.8, kept by claim 3.6: IT_SERVICES=docker means docker mode and never
+// falls back to local services. Docker is denied here, so the run stops at the
+// docker gate (it names Docker) and never reaches go.
+func TestIntegrationScriptDockerMode(t *testing.T) {
+	r := runScript(t, []string{"IT_SERVICES=docker", "TEST_DATABASE_URL=postgres://u:p@h:1/x", "VALKEY_ADDR=v:1"})
 	if r.exit == 0 {
 		t.Fatalf("exit = 0, want non-zero with docker denied\nstderr:\n%s", r.stderr)
 	}

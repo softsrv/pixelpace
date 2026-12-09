@@ -11,7 +11,7 @@ make dev-stop         # docker compose down (plain `docker compose down` works t
 make run              # Run without hot-reload
 make build            # Compile to ./bin/app
 make test             # Run unit tests
-make test-integration # Run integration tests (default IT_SERVICES=docker: starts disposable Postgres and Valkey containers, needs Docker and GNU `timeout`/`gtimeout`; IT_SERVICES=env: uses the TEST_DATABASE_URL and VALKEY_ADDR you give and needs neither; the database must be fresh and disposable, one per run: the migrator refuses one whose schema already holds tables (a retry needs a new database) and never drops or resets it. Either way it applies db/migrations with `go run ./cmd/migrate-test` (per-file limit MIGRATION_TIMEOUT seconds, default 120), runs integration-tagged tests one package at a time with -p 1 and -count=1 (no cached results), and fails if any test skips or none runs)
+make test-integration # Run integration tests (IT_SERVICES unset: disposable Postgres and Valkey containers when Docker answers, else pinned sha256-verified local Postgres 17 and Valkey 8.1 binaries cached in `.local/cache` (linux/x86_64, non-root only; needs curl, unzip, xz); IT_SERVICES=docker needs Docker and GNU `timeout`/`gtimeout` and never falls back; IT_SERVICES=local always uses the local binaries; IT_SERVICES=env: uses the TEST_DATABASE_URL and VALKEY_ADDR you give and needs neither; the database must be fresh and disposable, one per run: the migrator refuses one whose schema already holds tables (a retry needs a new database) and never drops or resets it. Either way it applies db/migrations with `go run ./cmd/migrate-test` (per-file limit MIGRATION_TIMEOUT seconds, default 120), runs integration-tagged tests one package at a time with -p 1 and -count=1 (no cached results), and fails if any test skips or none runs)
 make test-integration-env # CI's form: IT_SERVICES=env with docker, psql, timeout and gtimeout denied (scripts/without-docker.sh); needs TEST_DATABASE_URL (a fresh database) and VALKEY_ADDR
 make test-cover       # Run tests with HTML coverage report
 make fmt              # gofmt the repo
@@ -47,7 +47,7 @@ node --test web/static/js/*.test.mjs
 To run a single Go test:
 ```bash
 go test ./internal/auth/... -run TestJWTRoundTrip
-./scripts/test-integration.sh -run TestMigration000020ReversibleIntegration  # same throwaway containers as make test-integration; extra args go to go test, and a filter matching no test fails the run
+./scripts/test-integration.sh -run TestMigration000020ReversibleIntegration  # same throwaway services as make test-integration (containers, or local binaries when Docker is unreachable); extra args go to go test, and a filter matching no test fails the run
 TEST_DATABASE_URL=... VALKEY_ADDR=... go test -tags integration ./internal/app/... -run TestMigration000020ReversibleIntegration  # against services you run yourself; without TEST_DATABASE_URL (and VALKEY_ADDR where used) the test skips
 ```
 

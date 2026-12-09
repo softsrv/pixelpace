@@ -66,8 +66,10 @@ build:
 test:
 	go test ./...
 
-# Services: IT_SERVICES=docker (default) starts containers; IT_SERVICES=env
-# uses the TEST_DATABASE_URL (a fresh, empty database each run) and VALKEY_ADDR you give.
+# Services: IT_SERVICES=docker starts containers; IT_SERVICES=local starts the
+# pinned local Postgres and Valkey (no Docker); IT_SERVICES=env uses the
+# TEST_DATABASE_URL (a fresh, empty database each run) and VALKEY_ADDR you give.
+# Unset: docker when it is reachable, else local.
 test-integration:
 	./scripts/test-integration.sh
 

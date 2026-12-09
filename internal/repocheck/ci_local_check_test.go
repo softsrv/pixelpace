@@ -23,6 +23,12 @@ type config struct {
 	goCommands                map[string]bool
 	// uses is the closed allowlist of actions (claim 4.4).
 	uses map[string]useEntry
+	// dockerScripts: scripts that may hold marked Docker-mode blocks, each
+	// with the script that provides the same service without Docker (claim 4.2).
+	dockerScripts map[string]string
+	// denyScripts: scripts whose purpose is to refuse docker and psql; they
+	// name those tools only to deny them and are not scanned.
+	denyScripts map[string]bool
 }
 
 // useEntry is one allowed action: the make target that is its local form
@@ -68,6 +74,10 @@ func realConfig() config {
 		// and no service.
 		goCommands: set("go test ./..."),
 		uses:       usesAllowlist,
+		dockerScripts: map[string]string{
+			"scripts/test-integration.sh": "scripts/local-services.sh",
+		},
+		denyScripts: set("scripts/without-docker.sh"),
 	}
 }
 
@@ -187,8 +197,14 @@ func checkRepo(fsys fs.FS, cfg config) []string {
 	if err != nil {
 		return []string{"cannot parse the workflow: " + err.Error()}
 	}
-	_, v := checkSteps(j, mk, cfg)
+	targets, v := checkSteps(j, mk, cfg)
 	out = append(out, v...)
+	var roots []string
+	for _, t := range targets {
+		roots = append(roots, t)
+	}
+	r := closure(fsys, mk, roots)
+	out = append(out, scanTools(fsys, mk, r, cfg)...)
 	out = append(out, checkUses(j, mk, cfg)...)
 	sort.Strings(out)
 	return out

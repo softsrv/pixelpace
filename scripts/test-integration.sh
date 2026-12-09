@@ -87,7 +87,10 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM HUP
 
+# repocheck: docker-mode begin
 # ---- Docker mode only: the functions below run only when IT_SERVICES=docker.
+# (The markers delimit the only code in this script that may run docker; the
+# guard in internal/repocheck refuses docker, psql and pg_isready elsewhere.)
 
 # run_bounded <secs> <step> <cmd...>: run cmd with a time limit; on timeout name the step.
 run_bounded() {
@@ -288,6 +291,9 @@ start_docker_services() {
   export VALKEY_ADDR="127.0.0.1:${VALKEY_PORT}"
 }
 
+# repocheck: docker-mode end
+
+# repocheck: docker-mode begin
 # IT_SERVICES unset: use Docker when it answers, else the local binaries. With
 # no docker command Docker is unreachable, so local is used. The probe needs a
 # time limit: with docker present but no timeout/gtimeout, reachability is
@@ -303,6 +309,7 @@ if [ "$AUTO_MODE" -eq 1 ]; then
     echo "Docker is not reachable: starting local Postgres and Valkey (IT_SERVICES=docker requires Docker)" >&2
   fi
 fi
+# repocheck: docker-mode end
 
 if [ "$IT_SERVICES" = docker ]; then
   start_docker_services

@@ -325,9 +325,10 @@ func shellCommands(src string) (cmds []shellCommand, problem string) {
 		switch {
 		case quote == '\'':
 			write(c)
-			if c == '\'' {
+			switch c {
+			case '\'':
 				quote = 0
-			} else if c == '\n' {
+			case '\n':
 				line++
 			}
 		case quote == '"':
@@ -342,9 +343,10 @@ func shellCommands(src string) (cmds []shellCommand, problem string) {
 				continue
 			}
 			write(c)
-			if c == '"' {
+			switch c {
+			case '"':
 				quote = 0
-			} else if c == '\n' {
+			case '\n':
 				line++
 			}
 		case c == '\\':

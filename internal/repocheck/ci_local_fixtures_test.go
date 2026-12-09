@@ -399,8 +399,8 @@ func TestScanFetchAcceptsAPinnedVerifiedDownload(t *testing.T) {
 	script := "V=1.2.3\nURL=https://h/$V/x.tgz\ncurl -fsSL --output \"$tmp\" \"$URL\"\nhave=$(sha256sum \"$tmp\")\nif [ \"$have\" != \"$want\" ]; then exit 1; fi\n"
 	wantClean(t, fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": script}))
 	for name, script := range map[string]string{
-		"equal or exit":           "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\n[ \"$have\" = \"$want\" ] || { echo bad >&2; exit 1; }\n",
-		"else branch exits":       "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\nif [ \"$have\" = \"$want\" ]; then echo ok; else echo bad >&2; exit 2; fi\n",
+		"equal or exit":             "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\n[ \"$have\" = \"$want\" ] || { echo bad >&2; exit 1; }\n",
+		"else branch exits":         "curl -fsSL -o \"$f\" https://h/v1.2.3/x\nhave=$(sha256sum \"$f\")\nif [ \"$have\" = \"$want\" ]; then echo ok; else echo bad >&2; exit 2; fi\n",
 		"sha256sum -c under set -e": "set -euo pipefail\ncurl -fsSL -o x https://h/v1.2.3/x\necho \"abc  x\" | sha256sum -c -\n",
 		"two URLs, each verified":   "A=https://h/v1.2.3/a\nB=https://h/v4.5.6/b\nget() {\n  curl -fsSL -o \"$2\" \"$1\"\n  have=$(sha256sum \"$2\")\n  [ \"$have\" = \"$3\" ] || return 4\n}\nget \"$A\" a abc\nget \"$B\" b def\necho \"fetched $A\"\n",
 	} {

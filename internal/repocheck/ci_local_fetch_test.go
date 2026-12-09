@@ -343,8 +343,8 @@ func hasChecksumCheck(lines []string, target string, errexit bool) bool {
 // shellFunction is one function a script defines: its name and the indexes
 // of its first and last line.
 type shellFunction struct {
-	name       string
-	from, to   int
+	name     string
+	from, to int
 }
 
 // shellFunctions lists the functions defined in lines (NAME() { ... } or

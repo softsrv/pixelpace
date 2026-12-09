@@ -16,7 +16,7 @@ func TestParseMakefileExpandsVariablesInRuleLines(t *testing.T) {
 		{"substitution ref", "DEPS = b.x c.x\na: $(DEPS:.x=)\nb:\nc:\n", "a", "b,c"},
 		{"target named by a var", "T = a\n$(T): b\nb:\n", "a", "b"},
 		{"colon inside a reference", "DEPS = b c\na: $(DEPS:%=%)\nb:\nc:\n", "a", "b,c"},
-		{"run-time word dropped", "a: $(shell echo b) c\nb:\nc:\n", "a", "c"},
+		{"run-time word not followed", "a: $(shell echo b) c\nb:\nc:\n", "a", "c"},
 		{"literal still read", "a: b c\nb:\nc:\n", "a", "b,c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,4 +81,18 @@ func TestClosureFollowsVariablePrerequisites(t *testing.T) {
 	if got := strings.Join(r.scriptPaths(), ","); got != "scripts/b.sh" {
 		t.Fatalf("scripts = %s", got)
 	}
+}
+
+// Fail closed: a reached rule whose prerequisite only make can resolve at run
+// time is a violation; the same rule unreached is not.
+func TestUnsupportedPrerequisiteOnAReachedRuleFails(t *testing.T) {
+	for name, mk := range map[string]string{
+		"shell":    ".PHONY: it db\nit: $(shell echo db)\ndb:\n\tpsql -c x\n",
+		"wildcard": ".PHONY: it\nit: $(wildcard *.x)\n\t@:\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantViolation(t, varDepFixture(mk, nil), "the guard cannot follow it")
+		})
+	}
+	wantClean(t, varDepFixture(".PHONY: it other\nit:\n\tgo build ./...\nother: $(shell echo db)\n\t@:\n", nil))
 }

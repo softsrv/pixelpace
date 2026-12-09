@@ -216,7 +216,7 @@ func yUnquote(s string) (string, error) {
 	if i >= len(s) {
 		return "", fmt.Errorf("unterminated quoted scalar %s", s)
 	}
-	if tail := strings.TrimLeft(s[i+1:], " \t"); tail != "" && !(strings.HasPrefix(tail, "#") && len(tail) < len(s[i+1:])) {
+	if tail := strings.TrimLeft(s[i+1:], " \t"); tail != "" && (!strings.HasPrefix(tail, "#") || len(tail) >= len(s[i+1:])) {
 		return "", fmt.Errorf("content after a quoted scalar: %s", s)
 	}
 	return b.String(), nil

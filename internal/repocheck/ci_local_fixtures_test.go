@@ -331,13 +331,18 @@ func TestDryRunKeepsCIsMakeContext(t *testing.T) {
 
 // Claim 4.2: the Makefile's includes are a closed set.
 func TestCheckIncludesAllowsOnlyTheEnvFile(t *testing.T) {
-	for _, line := range []string{"-include ci.mk", "include other.mk", "sinclude x.mk", "-include .env ci.mk", "$(eval include x)", "X := $(eval y)"} {
+	for _, line := range []string{"-include ci.mk", "include other.mk", "sinclude x.mk", "-include .env ci.mk", "$(eval include x)", "X := $(eval y)",
+		// Continued directives are read as Make joins them.
+		"-include \\\n  ci.mk", "-include .env \\\n  ci.mk", "X := \\\n  $(eval y)", "ifdef \\\n  FOO\nendif"} {
 		t.Run(line, func(t *testing.T) {
-			if vs := checkIncludes("a := 1\n" + line + "\nb:\n\t@:\n"); len(vs) == 0 {
+			src := "a := 1\n" + line + "\nb:\n\t@:\n"
+			if vs := append(checkIncludes(src), checkMakeInputs(src)...); len(vs) == 0 {
 				t.Fatalf("%q: want a violation", line)
 			}
 		})
 	}
+	wantViolation(t, checkIncludes("a := 1\n-include \\\n  ci.mk\n"), `Makefile:2 "-include ci.mk"`)
+	wantViolation(t, checkMakeInputs("ifndef \\\n  FOO\nendif\n"), "Makefile:1 ")
 	wantClean(t, checkIncludes("a := 1\n-include .env\nexport\nb:\n\t@echo include x\n"))
 	wantViolation(t, fixtureRepo("build", "-include ci.mk\n"+fixtureMakefile, nil), `"-include ci.mk"`)
 }

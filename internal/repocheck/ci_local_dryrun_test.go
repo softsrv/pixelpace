@@ -284,20 +284,50 @@ func copyTree(fsys fs.FS, dst string) error {
 // reproduce from the step's declared env; each fails closed.
 var unreproducible = []string{"$(origin ", "${origin ", "$(flavor ", "${flavor ", "$(value ", "${value "}
 
+// makeLines returns the Makefile's logical lines with the 1-based number of
+// each one's first physical line: Make joins a line ending in a backslash with
+// the next (outside a recipe, too), so a directive wrapped over lines
+// (`-include \` / `ci.mk`) is read whole.
+func makeLines(makefileText string) (lines []string, numbers []int) {
+	var cur strings.Builder
+	first := 0
+	for i, l := range strings.Split(makefileText, "\n") {
+		if first == 0 {
+			first = i + 1
+		}
+		if continues(l) {
+			cur.WriteString(l[:len(l)-1] + " ")
+			continue
+		}
+		cur.WriteString(l)
+		lines = append(lines, cur.String())
+		numbers = append(numbers, first)
+		cur.Reset()
+		first = 0
+	}
+	if first != 0 {
+		lines = append(lines, cur.String())
+		numbers = append(numbers, first)
+	}
+	return lines, numbers
+}
+
 // checkMakeInputs refuses an ifdef/ifndef directive or an unreproducible
 // function in the Makefile: the dry-run cannot know whether CI's runner
 // defines the variable, so it could print a recipe CI never runs.
 func checkMakeInputs(makefileText string) []string {
 	var out []string
-	for i, line := range strings.Split(makefileText, "\n") {
+	lines, numbers := makeLines(makefileText)
+	for k, line := range lines {
+		no := numbers[k]
 		if !strings.HasPrefix(line, "\t") {
 			if f := strings.Fields(line); len(f) > 0 && (f[0] == "ifdef" || f[0] == "ifndef") {
-				out = append(out, fmt.Sprintf("Makefile:%d %q depends on whether CI's runner defines a variable, which the guard's dry-run cannot reproduce; compare its value with ifeq instead", i+1, strings.TrimSpace(line)))
+				out = append(out, fmt.Sprintf("Makefile:%d %q depends on whether CI's runner defines a variable, which the guard's dry-run cannot reproduce; compare its value with ifeq instead", no, strings.TrimSpace(line)))
 			}
 		}
 		for _, u := range unreproducible {
 			if strings.Contains(line, u) {
-				out = append(out, fmt.Sprintf("Makefile:%d uses %s...), whose answer the guard's dry-run cannot reproduce", i+1, strings.TrimSpace(u)))
+				out = append(out, fmt.Sprintf("Makefile:%d uses %s...), whose answer the guard's dry-run cannot reproduce", no, strings.TrimSpace(u)))
 			}
 		}
 	}
@@ -316,9 +346,11 @@ const allowedInclude = "-include .env"
 // .env is invisible to it; CI's checkout has no .env.
 func checkIncludes(makefileText string) []string {
 	var out []string
-	for i, line := range strings.Split(makefileText, "\n") {
+	lines, numbers := makeLines(makefileText)
+	for k, line := range lines {
+		no := numbers[k]
 		if strings.Contains(line, "$(eval") || strings.Contains(line, "${eval") {
-			out = append(out, fmt.Sprintf("Makefile:%d uses $(eval, which can define rules the guard cannot see", i+1))
+			out = append(out, fmt.Sprintf("Makefile:%d uses $(eval, which can define rules the guard cannot see", no))
 		}
 		if strings.HasPrefix(line, "\t") {
 			continue
@@ -329,8 +361,8 @@ func checkIncludes(makefileText string) []string {
 		}
 		switch f[0] {
 		case "include", "-include", "sinclude":
-			if strings.TrimSpace(line) != allowedInclude {
-				out = append(out, fmt.Sprintf("Makefile:%d %q: the only include allowed is %q, so no recipe hides in a file the dry-run does not see", i+1, strings.TrimSpace(line), allowedInclude))
+			if strings.Join(f, " ") != allowedInclude {
+				out = append(out, fmt.Sprintf("Makefile:%d %q: the only include allowed is %q, so no recipe hides in a file the dry-run does not see", no, strings.Join(f, " "), allowedInclude))
 			}
 		}
 	}

@@ -29,7 +29,7 @@ export
 # Make-only: keep the bare `export` above from running `uname` for every recipe.
 unexport SQLC_INSTALL_DIR SQLC SQLC_OS SQLC_ARCH SQLC_SHA256 SQLC_URL
 
-.PHONY: dev dev-logs dev-stop air run build test test-integration test-integration-env fmt lint \
+.PHONY: dev dev-logs dev-stop air run build test test-integration test-integration-env fmt fmt-check lint \
         daisyui-install pixi-install tailwind tailwind-watch \
         migrate-up migrate-down migrate-create migrate-status \
         sqlc-install sqlc-generate sqlc-check \
@@ -86,6 +86,16 @@ test-cover:
 
 fmt:
 	gofmt -w .
+
+# CI's gofmt step: lists the files gofmt would change and fails when there are
+# any, or when gofmt itself fails (its error is never mistaken for "clean").
+fmt-check:
+	@unformatted=$$(gofmt -l .) || { echo "fmt-check: gofmt failed" >&2; exit 1; }; \
+	if [ -n "$$unformatted" ]; then \
+		echo "Unformatted files:" >&2; \
+		echo "$$unformatted" >&2; \
+		exit 1; \
+	fi
 
 lint:
 	golangci-lint run

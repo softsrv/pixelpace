@@ -15,6 +15,7 @@ make test-integration # Run integration tests (IT_SERVICES unset: disposable Pos
 make test-integration-env # CI's form: IT_SERVICES=env with docker, psql, timeout and gtimeout denied (scripts/without-docker.sh); needs TEST_DATABASE_URL (a fresh database) and VALKEY_ADDR
 make test-cover       # Run tests with HTML coverage report
 make fmt              # gofmt the repo
+make fmt-check        # CI's gofmt step: list unformatted files and fail if any
 make lint             # golangci-lint run
 
 # Database
@@ -83,6 +84,7 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 | `internal/http/handlers` | Auth and page handlers, rooms and lobby, quick match, race page and WebSocket, leaderboard, and Concept2 |
 | `internal/http/middleware` | Authentication, rate limiting, security headers, body limits, request logging, and request IDs |
 | `internal/realtime` | `Broadcaster` interface, Valkey pub/sub on `race:<id>`, and an in-memory `Fake` for tests |
+| `internal/repocheck` | Tests only: the guard that every step of CI job `ci` is a plain `make <target>` (or `go test ./...`) the runner can run; so far it checks step shape (claim 4.1) |
 | `internal/sqlcinstall` | Tests only: drive the real `make sqlc-install` offline (pinned release, sha256 check, install dir) |
 | `internal/users` | Email normalization and validation, password validation |
 | `web` | Embeds templates and static assets in the Go binary |

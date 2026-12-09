@@ -34,16 +34,25 @@ const dryRunTimeout = 60 * time.Second
 var sandboxTools = []string{"uname", "tr", "sed"}
 
 // dryRun prints, with GNU Make's own -n, every command `make <targets>` would
-// run. Only the Makefile is copied into a fresh directory, and Make runs with
-// an environment holding nothing but a PATH of sandboxTools, so neither the
-// caller's MAKEFLAGS, GOFLAGS or SQLC_* settings nor any other file of the
-// tree can change the answer. Make is called by its absolute path, so
-// $(MAKE) expands to that path and Make follows the recursion under -n; a
-// bare `make` at command position is not followed and is a problem. A
-// non-zero exit, any stderr output or a timeout is a problem naming the
-// targets. (A `+`-prefixed recipe line runs even under -n; in the sandbox it
-// finds none of the tools a real recipe needs, so it fails the same way.)
-func dryRun(fsys fs.FS, targets []string) (text string, problems []string) {
+// run in CI's context: in a fresh copy of the whole tree fsys holds (the
+// checkout's tracked files, trackedTree, so a recipe chosen by a checked-in
+// file is the one CI gets; never the real tree, since a $(shell ...) runs
+// even under -n), with the step's declared env plus the CI=true and
+// GITHUB_ACTIONS=true every GitHub-hosted step has, and a PATH of
+// sandboxTools only, so the caller's MAKEFLAGS, GOFLAGS or SQLC_* cannot
+// change the answer. A file a $(wildcard ...) names that the tree lacks may be
+// created by an earlier step (sqlc-install makes the sqlc that sqlc-check
+// selects), so Make is asked twice: as the tree is, and with every such path
+// present; both texts are returned. What the guard cannot reproduce fails
+// closed: a wildcard path outside the copy or a pattern matching nothing, an
+// undefined variable (--warn-undefined-variables writes to stderr), a step
+// env that sets PATH. Make is called by its absolute path, so $(MAKE)
+// expands to that path and Make follows the recursion under -n; a bare
+// `make` at command position is not followed and is a problem. A non-zero
+// exit, any stderr output or a timeout is a problem naming the targets. (A
+// `+`-prefixed recipe line runs even under -n; in the sandbox it finds none
+// of the tools a real recipe needs, so it fails the same way.)
+func dryRun(fsys fs.FS, targets []string, env map[string]string) (text string, problems []string) {
 	what := "make " + strings.Join(targets, " ")
 	fail := func(format string, a ...any) (string, []string) {
 		return "", []string{fmt.Sprintf("%s: the dry-run could not run: %s", what, fmt.Sprintf(format, a...))}
@@ -51,6 +60,9 @@ func dryRun(fsys fs.FS, targets []string) (text string, problems []string) {
 	src, err := fs.ReadFile(fsys, "Makefile")
 	if err != nil {
 		return fail("%v", err)
+	}
+	if _, ok := env["PATH"]; ok {
+		return fail("the step's env sets PATH, which the guard cannot reproduce")
 	}
 	makeBin, err := exec.LookPath("make")
 	if err != nil {
@@ -68,12 +80,13 @@ func dryRun(fsys fs.FS, targets []string) (text string, problems []string) {
 			problems = append(problems, fmt.Sprintf("%s: removing the dry-run sandbox failed: %v", what, err))
 		}
 	}()
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return fail("%v", err)
+	}
 	bin := filepath.Join(dir, ".bin")
 	work := filepath.Join(dir, "work")
-	for _, d := range []string{bin, work} {
-		if err := os.Mkdir(d, 0o755); err != nil {
-			return fail("%v", err)
-		}
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		return fail("%v", err)
 	}
 	for _, tool := range sandboxTools {
 		p, err := exec.LookPath(tool)
@@ -87,30 +100,68 @@ func dryRun(fsys fs.FS, targets []string) (text string, problems []string) {
 			return fail("%v", err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(work, "Makefile"), src, 0o644); err != nil {
-		return fail("%v", err)
+	if err := copyTree(fsys, work); err != nil {
+		return fail("copying the tree: %v", err)
+	}
+	cmdEnv := []string{"PATH=" + bin, "CI=true", "GITHUB_ACTIONS=true"}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		cmdEnv = append(cmdEnv, k+"="+env[k])
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), dryRunTimeout)
-	defer cancel()
-	args := append([]string{"-n", "--no-print-directory", "-f", "Makefile"}, targets...)
-	cmd := exec.CommandContext(ctx, makeBin, args...)
-	cmd.Dir = work
-	cmd.Env = []string{"PATH=" + bin}
-	cmd.WaitDelay = 5 * time.Second
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	runErr := cmd.Run()
-
-	switch {
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		problems = append(problems, fmt.Sprintf("%s: GNU Make's dry-run did not finish within %s", what, dryRunTimeout))
-	case runErr != nil:
-		problems = append(problems, fmt.Sprintf("%s: GNU Make's dry-run failed (%v): %s", what, runErr, strings.TrimSpace(stderr.String())))
-	case stderr.Len() > 0:
-		problems = append(problems, fmt.Sprintf("%s: GNU Make's dry-run wrote to stderr: %s", what, strings.TrimSpace(stderr.String())))
+	// make runs Make -n in the copy and returns what it printed, or a
+	// problem.
+	mk := func(label string, args ...string) (string, string) {
+		ctx, cancel := context.WithTimeout(context.Background(), dryRunTimeout)
+		defer cancel()
+		args = append([]string{"-n", "--no-print-directory", "--warn-undefined-variables", "-f", "Makefile"}, args...)
+		cmd := exec.CommandContext(ctx, makeBin, args...)
+		cmd.Dir = work
+		cmd.Env = cmdEnv
+		cmd.WaitDelay = 5 * time.Second
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		runErr := cmd.Run()
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return stdout.String(), fmt.Sprintf("%s: GNU Make's dry-run%s did not finish within %s", what, label, dryRunTimeout)
+		case runErr != nil:
+			return stdout.String(), fmt.Sprintf("%s: GNU Make's dry-run%s failed (%v): %s", what, label, runErr, strings.TrimSpace(stderr.String()))
+		case stderr.Len() > 0:
+			return stdout.String(), fmt.Sprintf("%s: GNU Make's dry-run%s wrote to stderr: %s", what, label, strings.TrimSpace(stderr.String()))
+		}
+		return stdout.String(), ""
 	}
-	text = stdout.String()
+
+	absent, problem := wildcardPaths(string(src), work, dir, mk)
+	if problem != "" {
+		return "", []string{problem}
+	}
+	out, problem := mk("", targets...)
+	if problem != "" {
+		problems = append(problems, problem)
+	}
+	texts := []string{out}
+	if len(absent) > 0 {
+		for _, p := range absent {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				return fail("%v", err)
+			}
+			if err := os.WriteFile(p, nil, 0o755); err != nil {
+				return fail("%v", err)
+			}
+		}
+		out, problem := mk(" with "+strings.Join(absent, ", ")+" present", targets...)
+		if problem != "" {
+			problems = append(problems, problem)
+		}
+		texts = append(texts, out)
+	}
+	text = strings.Join(texts, "\n")
 	lines, numbers := codeLines(text)
 	for k, line := range lines {
 		if runsBareMake(line) {
@@ -118,6 +169,139 @@ func dryRun(fsys fs.FS, targets []string) (text string, problems []string) {
 		}
 	}
 	return text, problems
+}
+
+// wildcardMarker prefixes each wildcard argument the expansion pass prints.
+const wildcardMarker = "REPOCHECK_WILDCARD:"
+
+// wildcardPaths asks Make (through mk, in the copy at work) what each
+// $(wildcard ...) of the Makefile names, and returns the paths the copy lacks,
+// which an earlier step may create. A path outside work, or a pattern that
+// matches nothing in the copy, cannot be reproduced and is a problem.
+func wildcardPaths(makefile, work, dir string, mk func(string, ...string) (string, string)) (absent []string, problem string) {
+	args := wildcardArgs(makefile)
+	if len(args) == 0 {
+		return nil, ""
+	}
+	var probe strings.Builder
+	for _, a := range args {
+		fmt.Fprintf(&probe, "$(info %s%s)\n", wildcardMarker, a)
+	}
+	probe.WriteString("repocheck-wildcards: ; @:\n")
+	probeFile := filepath.Join(dir, "wildcards.mk")
+	if err := os.WriteFile(probeFile, []byte(probe.String()), 0o644); err != nil {
+		return nil, err.Error()
+	}
+	out, problem := mk(" (expanding $(wildcard) arguments)", "-f", probeFile, "repocheck-wildcards")
+	if problem != "" {
+		return nil, problem
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		rest, ok := strings.CutPrefix(line, wildcardMarker)
+		if !ok {
+			continue
+		}
+		for _, w := range strings.Fields(rest) {
+			p := w
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(work, p)
+			}
+			p = filepath.Clean(p)
+			if !strings.HasPrefix(p, work+string(filepath.Separator)) {
+				return nil, fmt.Sprintf("the Makefile's $(wildcard %s) looks outside the checkout; the guard cannot reproduce what CI's runner has there", w)
+			}
+			if strings.ContainsAny(w, "*?[") {
+				if m, _ := filepath.Glob(p); len(m) == 0 {
+					return nil, fmt.Sprintf("the Makefile's $(wildcard %s) matches no tracked file; the guard cannot reproduce what an earlier step may create", w)
+				}
+				continue
+			}
+			if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) && !seen[p] {
+				seen[p] = true
+				absent = append(absent, p)
+			}
+		}
+	}
+	sort.Strings(absent)
+	return absent, ""
+}
+
+// wildcardArgs is the argument text of every $(wildcard ...) or
+// ${wildcard ...} in the Makefile, in order.
+func wildcardArgs(makefile string) []string {
+	var out []string
+	for _, open := range []string{"$(wildcard ", "${wildcard "} {
+		for i := 0; ; {
+			k := strings.Index(makefile[i:], open)
+			if k < 0 {
+				break
+			}
+			start := i + k
+			end := matchClose(makefile, start+1)
+			if end < 0 {
+				break
+			}
+			out = append(out, strings.TrimSpace(makefile[start+len(open):end]))
+			i = end
+		}
+	}
+	return out
+}
+
+// copyTree writes every file of fsys under dst, keeping its permission bits
+// (a file with none recorded is written 0644).
+func copyTree(fsys fs.FS, dst string) error {
+	return fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, filepath.FromSlash(p))
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mode := info.Mode().Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		b, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(target, b, mode)
+	})
+}
+
+// unreproducible are Make constructs whose answer depends on where a variable
+// came from or whether the runner defines it, which the guard cannot
+// reproduce from the step's declared env; each fails closed.
+var unreproducible = []string{"$(origin ", "${origin ", "$(flavor ", "${flavor ", "$(value ", "${value "}
+
+// checkMakeInputs refuses an ifdef/ifndef directive or an unreproducible
+// function in the Makefile: the dry-run cannot know whether CI's runner
+// defines the variable, so it could print a recipe CI never runs.
+func checkMakeInputs(makefileText string) []string {
+	var out []string
+	for i, line := range strings.Split(makefileText, "\n") {
+		if !strings.HasPrefix(line, "\t") {
+			if f := strings.Fields(line); len(f) > 0 && (f[0] == "ifdef" || f[0] == "ifndef") {
+				out = append(out, fmt.Sprintf("Makefile:%d %q depends on whether CI's runner defines a variable, which the guard's dry-run cannot reproduce; compare its value with ifeq instead", i+1, strings.TrimSpace(line)))
+			}
+		}
+		for _, u := range unreproducible {
+			if strings.Contains(line, u) {
+				out = append(out, fmt.Sprintf("Makefile:%d uses %s...), whose answer the guard's dry-run cannot reproduce", i+1, strings.TrimSpace(u)))
+			}
+		}
+	}
+	return out
 }
 
 // allowedInclude is the one include directive the Makefile may hold.
@@ -128,8 +312,8 @@ const allowedInclude = "-include .env"
 // with a tab) whose first word is include, -include or sinclude is a
 // violation unless it is exactly allowedInclude, and any $(eval anywhere is
 // one (it can include, or define rules from text). Known limit: the dry-run
-// sandbox holds only the Makefile, so a recipe in an untracked local .env is
-// invisible to it; CI's checkout has no .env.
+// copies only the checkout's tracked files, so a recipe in an untracked local
+// .env is invisible to it; CI's checkout has no .env.
 func checkIncludes(makefileText string) []string {
 	var out []string
 	for i, line := range strings.Split(makefileText, "\n") {

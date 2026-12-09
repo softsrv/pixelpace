@@ -152,8 +152,11 @@ func TestRepoCI(t *testing.T) {
 			"gofmt -l .",                     // fmt-check
 			"sqlc-install: no pinned sha256", // sqlc-install
 			"sqlc generate -f db/sqlc.yaml",  // sqlc-check, through $(MAKE) sqlc-generate
-			"go build -ldflags=",             // build
-			"./scripts/test-integration.sh",  // test-integration-env
+			// sqlc-check as CI runs it, after sqlc-install put the binary
+			// in .local/bin (Makefile's SQLC selects it when present).
+			".local/bin/sqlc generate -f db/sqlc.yaml",
+			"go build -ldflags=",            // build
+			"./scripts/test-integration.sh", // test-integration-env
 			// sqlc-install downloads through the helper, with the pinned
 			// release URL and the pinned digest as Make expands them.
 			`./scripts/fetch-verified.sh "https://github.com/sqlc-dev/sqlc/releases/download/v1.31.1/sqlc_1.31.1_`,
@@ -186,6 +189,8 @@ func TestRepoCI(t *testing.T) {
 			"runs psql (psql -c 'select 1'): CI's make steps must not need it"},
 		"a bare make in a CI recipe": {"Makefile", "\t@$(MAKE) --no-print-directory sqlc-generate", "\t@make --no-print-directory sqlc-generate",
 			"runs a bare `make`"},
+		"sqlc-check runs psql through the installed binary's branch": {"Makefile", "$(if $(wildcard $(SQLC_INSTALL_DIR)/sqlc),$(SQLC_INSTALL_DIR)/sqlc,sqlc)", "$(if $(wildcard $(SQLC_INSTALL_DIR)/sqlc),psql,sqlc)",
+			"runs psql"},
 		"uses with an empty value": {".github/workflows/ci.yml", "uses: actions/setup-go@v5", `uses: ""`,
 			"empty or null value"},
 		"sqlc downloaded with curl instead of the helper": {"Makefile", `./scripts/fetch-verified.sh "$(SQLC_URL)" "$$tmp/sqlc.tar.gz" "$(SQLC_SHA256)"`, `curl -fsSL -o "$$tmp/sqlc.tar.gz" "$(SQLC_URL)"`,

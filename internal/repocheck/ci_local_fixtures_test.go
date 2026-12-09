@@ -258,11 +258,11 @@ func TestDryRunRefusesWhatMakeCannotResolve(t *testing.T) {
 	// A $(shell ...) the sandbox cannot run writes to stderr, so it fails
 	// loudly rather than hiding what it would print.
 	wantViolation(t, fixtureRepo("it", "X := $(shell curl -s https://example.com)\nit:\n\techo $(X)\n", nil), "wrote to stderr")
-	// Another makefile is not in the sandbox: including it is Make's error
-	// (and a violation of the include rule).
+	// An include is refused by the include rule even when Make can resolve
+	// it (the copy holds other.mk); a missing one is also Make's error.
 	vs := fixtureRepo("it", "include other.mk\nit:\n\t@:\n", map[string]string{"other.mk": "x:\n\tpsql\n"})
-	wantViolation(t, vs, "dry-run failed")
 	wantViolation(t, vs, `the only include allowed is "-include .env"`)
+	wantViolation(t, fixtureRepo("it", "include missing.mk\nit:\n\t@:\n", nil), "dry-run")
 	wantClean(t, fixtureRepo("build lint", fixtureMakefile, nil))
 }
 
@@ -283,6 +283,50 @@ func TestDryRunTextIsWhatIsScanned(t *testing.T) {
 	}
 	// A hint naming make in an echo is text, not recursion.
 	wantClean(t, fixtureRepo("it", "it:\n\t@echo \"run 'make sqlc-install'\" >&2\n", nil))
+}
+
+// Claim 4.2: Make is dry-run in CI's context, so a recipe chosen by a
+// checked-in file, by a step's declared env, by CI's own variables or by a
+// file an earlier step creates is the one scanned; what the guard cannot
+// reproduce fails closed.
+func TestDryRunKeepsCIsMakeContext(t *testing.T) {
+	envRepo := func(env, mk string, files map[string]string) []string {
+		wf := fixtureHeader + "    steps:\n      - run: make it\n" + env
+		cfg := fixtureConfig()
+		cfg.uses = nil
+		return checkRepo(fixtureFS(wf, mk, files), cfg)
+	}
+	for _, tc := range []struct {
+		name, env, mk string
+		files         map[string]string
+		want          string
+	}{
+		{"a checked-in file read by $(file)", "", "TOOL := $(file <ci/tool)\nit:\n\t$(TOOL) -c x\n",
+			map[string]string{"ci/tool": "psql"}, "runs psql (psql -c x)"},
+		{"a checked-in file's presence", "", "ifeq ($(wildcard ci/use-docker),ci/use-docker)\nRUN := docker run x\nelse\nRUN := true\nendif\nit:\n\t$(RUN)\n",
+			map[string]string{"ci/use-docker": ""}, "runs docker"},
+		{"a declared step variable", "        env:\n          DB_CLIENT: psql\n", "it:\n\t$(DB_CLIENT) -c x\n",
+			nil, "runs psql (psql -c x)"},
+		{"a step variable in a conditional", "        env:\n          MODE: ci\n", "ifeq ($(MODE),ci)\nRUN := docker run x\nelse\nRUN := true\nendif\nit:\n\t$(RUN)\n",
+			nil, "runs docker"},
+		{"CI=true on GitHub's runner", "", "ifeq ($(CI),true)\nRUN := psql -c x\nelse\nRUN := true\nendif\nit:\n\t$(RUN)\n",
+			nil, "runs psql"},
+		{"a file an earlier step installs", "", "TOOL = $(if $(wildcard .local/bin/tool),psql,true)\nit:\n\t$(TOOL) -c x\n",
+			nil, "runs psql"},
+		{"ifdef", "", "ifdef FOO\nX := a\nendif\nit:\n\t@:\n", nil, `"ifdef FOO" depends on whether CI's runner defines a variable`},
+		{"ifndef", "", "ifndef FOO\nX := a\nendif\nit:\n\t@:\n", nil, `"ifndef FOO" depends on whether`},
+		{"$(origin)", "", "X := $(origin FOO)\nit:\n\t@:\n", nil, "uses $(origin...), whose answer"},
+		{"an undefined variable", "", "it:\n\t$(DB_CLIENT) -c x\n", nil, "undefined variable 'DB_CLIENT'"},
+		{"a step env setting PATH", "        env:\n          PATH: /opt/bin\n", "it:\n\t@:\n", nil, "the step's env sets PATH"},
+		{"a wildcard outside the checkout", "", "X := $(wildcard /opt/tool)\nit:\n\t@:\n", nil, "looks outside the checkout"},
+		{"a wildcard pattern matching nothing", "", "X := $(wildcard bin/*)\nit:\n\t@:\n", nil, "matches no tracked file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { wantViolation(t, envRepo(tc.env, tc.mk, tc.files), tc.want) })
+	}
+	// The same Makefiles with the selecting input absent stay clean.
+	wantClean(t, envRepo("", "TOOL := $(file <ci/tool)\nit:\n\t$(TOOL) -c x\n", map[string]string{"ci/tool": "true"}))
+	wantClean(t, envRepo("        env:\n          DB_CLIENT: \"true\"\n", "it:\n\t$(DB_CLIENT) -c x\n", nil))
+	wantClean(t, envRepo("", "TOOL = $(if $(wildcard .local/bin/tool),.local/bin/tool,true)\nit:\n\t$(TOOL) -c x\n", nil))
 }
 
 // Claim 4.2: the Makefile's includes are a closed set.

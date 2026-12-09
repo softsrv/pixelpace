@@ -209,7 +209,7 @@ func checkUses(fsys fs.FS, j *job, cfg config) []string {
 	sort.Strings(names)
 	for _, name := range names {
 		if e := cfg.uses[name]; e.local != "" {
-			if _, problems := dryRun(fsys, []string{e.local}); len(problems) > 0 {
+			if _, problems := dryRun(fsys, []string{e.local}, nil); len(problems) > 0 {
 				out = append(out, fmt.Sprintf("allowlisted action %q has the local form `make %s`, which Make cannot resolve: %s", name, e.local, strings.Join(problems, "; ")))
 			}
 		}
@@ -297,8 +297,9 @@ func containsKey(keys []string, k string) bool {
 	return false
 }
 
-// dryRunSteps asks Make what each make step runs, and returns that text by
-// step index with every problem Make reported, named by its step.
+// dryRunSteps asks Make what each make step runs, in CI's context (the tree
+// and the step's own env), and returns that text by step index with every
+// problem Make reported, named by its step.
 func dryRunSteps(fsys fs.FS, j *job, targets map[int][]string) (texts map[int]string, problems []string) {
 	texts = map[int]string{}
 	idx := make([]int, 0, len(targets))
@@ -307,7 +308,7 @@ func dryRunSteps(fsys fs.FS, j *job, targets map[int][]string) (texts map[int]st
 	}
 	sort.Ints(idx)
 	for _, i := range idx {
-		text, ps := dryRun(fsys, targets[i])
+		text, ps := dryRun(fsys, targets[i], j.steps[i-1].env)
 		for _, p := range ps {
 			problems = append(problems, stepName(j.steps[i-1])+": "+p)
 		}
@@ -329,6 +330,7 @@ func checkRepo(fsys fs.FS, cfg config) []string {
 		return []string{"cannot read the Makefile: " + err.Error()}
 	}
 	out = append(out, checkIncludes(string(mfSrc))...)
+	out = append(out, checkMakeInputs(string(mfSrc))...)
 	j, err := parseWorkflow(string(wf), cfg.jobID)
 	if err != nil {
 		return append(out, "cannot parse the workflow: "+err.Error())

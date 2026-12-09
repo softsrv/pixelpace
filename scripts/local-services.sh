@@ -37,7 +37,31 @@ VALKEY_SHA256="85ebb3d4316ac960113f455a678f171c1509233284419164e5241b67f5144f50"
 # The longest one Valkey readiness probe may wait for an answer.
 VALKEY_PROBE_SECONDS=2
 
-LOCAL_SERVICES_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# abs_dir DIR: print DIR as exactly one line, its absolute path. A relative DIR
+# is resolved as ./DIR, so bash's cd never consults CDPATH (which would jump
+# to another directory of the same name and print it); cd's own output is
+# discarded. Fails, naming DIR, when DIR is empty or not a directory.
+abs_dir() {
+  local d="$1"
+  if [ -z "$d" ]; then
+    echo "Error: abs_dir: an empty name is not a directory" >&2
+    return 1
+  fi
+  case "$d" in
+    /*) ;;
+    *) d="./$d" ;;
+  esac
+  if [ ! -d "$d" ]; then
+    echo "Error: $1 is not a directory" >&2
+    return 1
+  fi
+  (cd -- "$d" >/dev/null 2>&1 && pwd) || {
+    echo "Error: cannot enter the directory $1" >&2
+    return 1
+  }
+}
+
+LOCAL_SERVICES_LIB_DIR="$(abs_dir "$(dirname "${BASH_SOURCE[0]}")")"
 # The directory of the current run; set by start_local_services, read by
 # stop_local_services.
 LOCAL_SERVICES_RUN_DIR=""
@@ -146,11 +170,11 @@ free_port() {
 }
 
 # run_base: the directory run directories pixelpace-it.* live in (TMPDIR, else
-# /tmp) as an absolute path, resolved once so no path built from it depends on
-# the working directory a launch later changes into.
+# /tmp) as one absolute path line, resolved once by abs_dir so no run path
+# depends on the caller's working directory or CDPATH.
 run_base() {
   local base="${TMPDIR:-/tmp}"
-  (cd "$base" 2>/dev/null && pwd) || {
+  abs_dir "$base" 2>/dev/null || {
     echo "Error: the run base TMPDIR=$base is not a directory" >&2
     return 1
   }
@@ -395,14 +419,14 @@ start_local_services() {
   }
 
   # Absolute from here on: every run path (data, logs, Valkey's --dir) is
-  # built from it and used after the launches below change directory.
+  # built from it, so none depends on the caller's working directory.
   base="$(run_base)" || return 1
   sweep_stale_runs || {
     echo "Error: an earlier run's local services could not be stopped (see above)" >&2
     return 1
   }
   mkdir -p "$cache" || return 1
-  cache="$(cd "$cache" && pwd)"
+  cache="$(abs_dir "$cache")" || return 1
   fetch_verified "$PG_JAR_URL" "$cache/embedded-postgres-${PG_VERSION}.jar" "$PG_JAR_SHA256" || {
     rc=$?
     return "$rc"

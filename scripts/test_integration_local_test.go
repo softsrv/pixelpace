@@ -147,9 +147,10 @@ func TestIntegrationScriptLocalServices(t *testing.T) {
 	}{
 		{"docker down, IT_SERVICES unset", []string{"STUB_INFO=down"}, false},
 		{"IT_SERVICES=local, docker up", []string{"STUB_INFO=ok", "IT_SERVICES=local"}, false},
-		// Finding relative-tmpdir-launch-paths: the launches change directory
-		// into the run, so a run path built from a relative TMPDIR must be
-		// made absolute first or PostgreSQL never starts.
+		// Finding relative-tmpdir-launch-paths: a relative TMPDIR is resolved
+		// by abs_dir under ./, never through CDPATH. The case exports a CDPATH
+		// holding a decoy directory of the same relative name: a bare cd
+		// would jump there and print it, giving a two-line run base.
 		{"IT_SERVICES=local, repo-relative TMPDIR", []string{"STUB_INFO=down", "IT_SERVICES=local"}, true},
 	}
 	for _, c := range cases {
@@ -158,7 +159,7 @@ func TestIntegrationScriptLocalServices(t *testing.T) {
 			// and verify both pinned archives; nothing is prewarmed.
 			cache := filepath.Join(t.TempDir(), "cache")
 			env := append(append([]string{}, c.env...), "LOCAL_SERVICES_CACHE="+cache)
-			relTmp := ""
+			relTmp, decoy := "", ""
 			var err error
 			if c.relTmp {
 				if err := os.MkdirAll(filepath.Join("..", ".local"), 0o755); err != nil {
@@ -172,6 +173,12 @@ func TestIntegrationScriptLocalServices(t *testing.T) {
 				// Relative to the repo root, where the script runs.
 				relTmp = filepath.Join(".local", filepath.Base(abs))
 				env = append(env, "TMPDIR="+relTmp)
+				decoyRoot := t.TempDir()
+				decoy = filepath.Join(decoyRoot, relTmp)
+				if err := os.MkdirAll(decoy, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				env = append(env, "CDPATH="+decoyRoot)
 			}
 			r := runLocalScript(t, env, true, "-run", "TestMigration000020ReversibleIntegration")
 			if relTmp != "" {
@@ -202,6 +209,11 @@ func TestIntegrationScriptLocalServices(t *testing.T) {
 			}
 			if left := leftovers(t, r.tmp); len(left) != 0 {
 				t.Errorf("the run left behind: %v", left)
+			}
+			if decoy != "" {
+				if left := leftovers(t, decoy); len(left) != 0 {
+					t.Errorf("the run used the CDPATH decoy %s: %v", decoy, left)
+				}
 			}
 		})
 	}

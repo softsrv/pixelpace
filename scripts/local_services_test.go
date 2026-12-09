@@ -95,6 +95,73 @@ func partials(t *testing.T, dest string) []string {
 	return m
 }
 
+// Finding relative-tmpdir-launch-paths: abs_dir prints exactly one absolute
+// line for every form of directory name, never consults CDPATH (a decoy
+// directory of the same name sits on it in every case) and fails by name on a
+// non-directory.
+func TestAbsDirIgnoresCDPATH(t *testing.T) {
+	work := t.TempDir()
+	decoyRoot := t.TempDir()
+	for _, d := range []string{"rel/tmp", "-dash", "rel/file"} {
+		for _, root := range []string{work, decoyRoot} {
+			if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// In work, rel/file is a file; on CDPATH it is a directory.
+	if err := os.Remove(filepath.Join(work, "rel/file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "rel/file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, arg, want string
+		ok              bool
+	}{
+		{"relative under a matching CDPATH", "rel/tmp", filepath.Join(work, "rel/tmp"), true},
+		{"leading-dash name", "-dash", filepath.Join(work, "-dash"), true},
+		{"absolute", filepath.Join(work, "rel"), filepath.Join(work, "rel"), true},
+		{"dot", ".", work, true},
+		{"file, a directory on CDPATH", "rel/file", "", false},
+		{"missing, a directory on CDPATH", "nope", "", false},
+		{"empty", "", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := runBash(t, `cd -- "$WORK" >/dev/null && abs_dir "$ARG"`,
+				"CDPATH="+decoyRoot, "WORK="+work, "ARG="+c.arg)
+			if !c.ok {
+				if r.exit == 0 || r.stdout != "" || !strings.Contains(r.stderr, "not a directory") {
+					t.Fatalf("abs_dir %q: exit %d stdout %q stderr %q, want a named failure", c.arg, r.exit, r.stdout, r.stderr)
+				}
+				return
+			}
+			if r.exit != 0 || r.stdout != c.want+"\n" {
+				t.Fatalf("abs_dir %q: exit %d stdout %q stderr %q, want one line %q", c.arg, r.exit, r.stdout, r.stderr, c.want)
+			}
+		})
+	}
+
+	// The library's own directory, sourced by a relative path whose directory
+	// name also exists on CDPATH.
+	if err := os.MkdirAll(filepath.Join(decoyRoot, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-c", `source scripts/local-services.sh; printf '%s\n' "$LOCAL_SERVICES_LIB_DIR"`)
+	cmd.Dir = ".."
+	cmd.Env = libEnv("CDPATH=" + decoyRoot)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := filepath.Abs(".")
+	if string(out) != want+"\n" {
+		t.Fatalf("LOCAL_SERVICES_LIB_DIR = %q, want one line %q", out, want)
+	}
+}
+
 // Claim 3.2: fetch_verified.
 func TestFetchVerified(t *testing.T) {
 	requireSha256sum(t)

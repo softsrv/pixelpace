@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
-
-# The pinned, sha256-verified local Postgres and Valkey (functions only).
+# The pinned, sha256-verified local Postgres and Valkey (functions only, among
+# them abs_dir, which resolves a directory without consulting CDPATH). Sourced
+# by its path next to this script, which needs no cd.
 # shellcheck source=scripts/local-services.sh
-source "$REPO_ROOT/scripts/local-services.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/local-services.sh"
+
+REPO_ROOT="$(abs_dir "$LOCAL_SERVICES_LIB_DIR/..")"
+cd -- "$REPO_ROOT"
 
 # Where the services come from, chosen by IT_SERVICES:
 #   docker  start Postgres and Valkey containers for this run; a Docker that

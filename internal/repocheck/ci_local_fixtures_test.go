@@ -342,7 +342,13 @@ func TestScanToolsRefusesPsqlAndDockerOutsideMarkedBlocks(t *testing.T) {
 		// Reach outside scripts/: every *.sh in the tree is scanned.
 		{"tools/db.sh runs docker", map[string]string{"tools/db.sh": "docker run x\n"}, "tools/db.sh:1 runs docker outside"},
 		{"marked script outside scripts/", map[string]string{"tools/db.sh": itBegin + "docker run x\n" + itEnd}, ""},
-		{"node_modules is skipped", map[string]string{"node_modules/x/y.sh": "psql -c x\n"}, ""},
+		// No directory is skipped by its name: a checked-in script under
+		// node_modules, vendor, third_party or .local is scanned too.
+		{"node_modules is scanned", map[string]string{"node_modules/x/y.sh": "psql -c x\n"}, "node_modules/x/y.sh:1 runs psql"},
+		{"vendor is scanned", map[string]string{"vendor/y.sh": "docker run x\n"}, "vendor/y.sh:1 runs docker outside"},
+		{"nested vendor is scanned", map[string]string{"sub/vendor/y.sh": "psql -c x\n"}, "sub/vendor/y.sh:1 runs psql"},
+		{"third_party is scanned", map[string]string{"third_party/t/y.sh": "pg_isready\n"}, "third_party/t/y.sh:1 runs pg_isready"},
+		{".local is scanned", map[string]string{".local/y.sh": "psql -c x\n"}, ".local/y.sh:1 runs psql"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vs := scriptsRepo(tc.files)
@@ -385,18 +391,35 @@ func TestScanToolsExemptsOnlyTheDenyWrapperPath(t *testing.T) {
 	wantViolation(t, scriptsRepo(map[string]string{denyWrapper: "make x\n"}), denyWrapper+":1 runs a bare `make`")
 }
 
-func TestShellFilesWalksTheWholeTreeButTheSkipSet(t *testing.T) {
+// shellFiles prunes no directory by its name: the tree it walks is the
+// checkout's tracked files (trackedTree), so every *.sh in it is scanned.
+func TestShellFilesWalksEveryDirectory(t *testing.T) {
 	fsys := fixtureFS("", "", map[string]string{
 		"a.sh": "", "tools/b.sh": "", "x/y/c.sh": "", "scripts/d.txt": "",
-		".git/hooks/e.sh": "", "node_modules/f.sh": "", "vendor/g.sh": "", "third_party/h.sh": "", ".local/i.sh": "",
-		"sub/vendor/j.sh": "",
+		"node_modules/f.sh": "", "vendor/g.sh": "", "third_party/h.sh": "", ".local/i.sh": "",
+		"sub/vendor/j.sh": "", "sub/node_modules/k.sh": "",
 	})
 	got, err := shellFiles(fsys)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(got, ",") != "a.sh,tools/b.sh,x/y/c.sh" {
-		t.Fatalf("shellFiles = %v", got)
+	want := ".local/i.sh,a.sh,node_modules/f.sh,sub/node_modules/k.sh,sub/vendor/j.sh,third_party/h.sh,tools/b.sh,vendor/g.sh,x/y/c.sh"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("shellFiles = %v, want %s", got, want)
+	}
+}
+
+// Claims 4.2 and 4.3: a CI recipe calling a checked-in script under a
+// directory once pruned by name: the guard names the script and what it
+// needs.
+func TestScanReachesScriptsUnderVendoredDirectories(t *testing.T) {
+	for _, dir := range []string{"vendor", "third_party", "node_modules", ".local", "sub/vendor"} {
+		t.Run(dir, func(t *testing.T) {
+			p := dir + "/tool/x.sh"
+			vs := fixtureRepo("ci", "ci: ; ./"+p+"\n", map[string]string{p: "psql -c x\ncurl -o y https://example.com/y\n"})
+			wantViolation(t, vs, p+":1 runs psql")
+			wantViolation(t, vs, p+":2 downloads outside scripts/fetch-verified.sh: runs curl")
+		})
 	}
 }
 

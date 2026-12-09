@@ -11,8 +11,8 @@ import (
 
 // Claim 4.3: nothing a CI step reaches downloads outside the one
 // verified-fetch helper. The scan reads what Make prints for the CI targets
-// (dryRunSteps) and every `*.sh` in the tree (shellFiles, the same walk and
-// skip set as the tool scan) except the helper itself, by its exact path. On
+// (dryRunSteps) and every `*.sh` in the tree (shellFiles, the same walk as
+// the tool scan, pruning no directory) except the helper itself, by its exact path. On
 // every code line (comment lines are skipped):
 //   - no denyWords word appears, wherever it sits on the line (after env,
 //     sh -c, command or a path: a word is any run of letters, digits, `_`

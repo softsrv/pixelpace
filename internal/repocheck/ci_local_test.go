@@ -42,23 +42,13 @@ func repoRoot(t *testing.T) string {
 	}
 }
 
-// realTree copies what the guard reads (the workflow, the Makefile, the
-// provider script and every *.sh the guard's walk finds) into a MapFS, so a
-// case can edit one file and leave the rest real.
+// realTree is the repository's checkout as git tracks it (trackedTree): what
+// CI's checkout holds, so a case can edit one file and leave the rest real.
 func realTree(t *testing.T) fstest.MapFS {
 	t.Helper()
-	root := os.DirFS(repoRoot(t))
-	files, err := shellFiles(root)
+	m, err := trackedTree(repoRoot(t))
 	if err != nil {
 		t.Fatal(err)
-	}
-	m := fstest.MapFS{}
-	for _, f := range append([]string{".github/workflows/ci.yml", "Makefile"}, files...) {
-		b, err := fs.ReadFile(root, f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m[f] = &fstest.MapFile{Data: b}
 	}
 	return m
 }
@@ -79,7 +69,7 @@ func edit(t *testing.T, m fstest.MapFS, file, old, new string) {
 var sqlcHelperCall = regexp.MustCompile(`\./scripts/fetch-verified\.sh "https://github\.com/sqlc-dev/sqlc/releases/download/v1\.31\.1/[^" ]+" "[^"]+" "[0-9a-f]{64}"`)
 
 func TestRepoCI(t *testing.T) {
-	root := os.DirFS(repoRoot(t))
+	root := realTree(t)
 	cfg := realConfig()
 
 	t.Run("the real job passes the guard", func(t *testing.T) {

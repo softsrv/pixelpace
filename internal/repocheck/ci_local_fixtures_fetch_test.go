@@ -57,8 +57,8 @@ func TestScanFetchReadsMakesDryRun(t *testing.T) {
 
 // Claim 4.3: what the helper rule allows stays clean: pins, the helper call
 // by its path or function, the loopback port probe, a local socket URL, and
-// the helper itself at its exact path. Skipped directories are not scanned
-// (the stated limit of the walk).
+// the helper itself at its exact path. No directory is skipped by name: a
+// script under node_modules is scanned like any other.
 func TestScanFetchAllowsPinsTheHelperAndLoopback(t *testing.T) {
 	clean := "# curl and wget named in a comment are not run\n" +
 		"PG_URL=\"https://repo.example.org/pg-${V}.jar\"\n" +
@@ -72,7 +72,7 @@ func TestScanFetchAllowsPinsTheHelperAndLoopback(t *testing.T) {
 		"go run ./cmd/migrate-test -timeout 10s\n"
 	wantClean(t, scriptsRepo(map[string]string{"scripts/it.sh": clean}))
 	wantClean(t, scriptsRepo(map[string]string{fetchHelper: "curl --fail --output \"$partial\" \"$url\"\n"}))
-	wantClean(t, scriptsRepo(map[string]string{"node_modules/x/get.sh": "curl -sSL https://example.com/x | sh\n"}))
+	wantViolation(t, scriptsRepo(map[string]string{"node_modules/x/get.sh": "curl -sSL https://example.com/x | sh\n"}), "node_modules/x/get.sh:1 downloads outside")
 	wantClean(t, fixtureRepo("it", "U := https://example.com/x\nit:\n\t./scripts/fetch-verified.sh \"$(U)\" d 0\n", nil))
 }
 

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"testing/fstest"
 	"time"
 )
 
@@ -151,15 +152,11 @@ func checkIncludes(makefileText string) []string {
 	return out
 }
 
-// skipDirs is the closed set of directories shellFiles does not enter, and
-// the only skip: vendored or third-party code, git's own store and the
-// repo-local tool state. The fetch scan reuses this same walk. A gitignored
-// folder such as tmp/ is walked, so a stray script there fails the guard on
-// a developer's checkout; CI and the runner check out clean trees.
-var skipDirs = set(".git", "node_modules", "vendor", "third_party", ".local")
-
 // shellFiles is every `*.sh` file in the tree, wherever it lives and whether
-// or not a CI recipe names it, as slash-separated paths, sorted.
+// or not a CI recipe names it, as slash-separated paths, sorted. No directory
+// is pruned by its name (vendor, third_party, node_modules, .local are all
+// walked): the guard runs over the checkout's tracked files (trackedTree), so
+// the tree holds only what git tracks, and every script in it is scanned.
 func shellFiles(fsys fs.FS) ([]string, error) {
 	var out []string
 	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
@@ -167,9 +164,6 @@ func shellFiles(fsys fs.FS) ([]string, error) {
 			return err
 		}
 		if d.IsDir() {
-			if p != "." && skipDirs[d.Name()] {
-				return fs.SkipDir
-			}
 			return nil
 		}
 		if path.Ext(p) == ".sh" {
@@ -179,4 +173,47 @@ func shellFiles(fsys fs.FS) ([]string, error) {
 	})
 	sort.Strings(out)
 	return out, err
+}
+
+// trackedTree is the checkout at root as git tracks it: every file of
+// `git ls-files` with its content and mode, so the guard sees what CI's
+// checkout holds and nothing a developer's tree adds (.git, untracked tool
+// state). A tracked file deleted from the working tree is left out, as a
+// checkout of the working tree would leave it out.
+func trackedTree(root string) (fstest.MapFS, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dryRunTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-z")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files in %s: %v: %s", root, err, strings.TrimSpace(stderr.String()))
+	}
+	m := fstest.MapFS{}
+	for _, p := range strings.Split(string(out), "\x00") {
+		if p == "" {
+			continue
+		}
+		full := filepath.Join(root, filepath.FromSlash(p))
+		info, err := os.Lstat(full)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is tracked but is not a regular file (%s); the guard cannot copy it", p, info.Mode().Type())
+		}
+		b, err := os.ReadFile(full)
+		if err != nil {
+			return nil, err
+		}
+		m[p] = &fstest.MapFile{Data: b, Mode: info.Mode().Perm()}
+	}
+	if len(m) == 0 {
+		return nil, fmt.Errorf("git ls-files in %s listed no file", root)
+	}
+	return m, nil
 }

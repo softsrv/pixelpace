@@ -406,11 +406,12 @@ func TestStartLocalServicesRefusesBeforeAnything(t *testing.T) {
 const wrapperScript = `
 trap stop_local_services EXIT
 trap 'if [ -n "${SL:-}" ]; then kill "$SL" 2>/dev/null; fi; exit 143' INT TERM HUP
-# list_run PREFIX: each process referring to the run directory, as cleanup
-# finds them (run_dir_pids), with the binary it runs.
+# list_run PREFIX: each process holding the run's run.lock, as cleanup finds
+# them (run_holder_pids), with the binary it runs.
 list_run() {
-  local p
-  for p in $(run_dir_pids "$LOCAL_SERVICES_RUN_DIR"); do
+  local p id
+  id="$(run_lock_id "$LOCAL_SERVICES_RUN_DIR")" || return 0
+  for p in $(run_holder_pids "$LOCAL_SERVICES_RUN_DIR" "$id"); do
     printf '%s%s\t%s\n' "$1" "$p" "$(readlink -f "/proc/$p/exe" 2>/dev/null)"
   done
 }
@@ -560,7 +561,7 @@ func startWrapper(t *testing.T, tmp, ending string, allowFail bool, extra ...str
 				}
 			}
 			if len(w.procs) == 0 {
-				t.Fatalf("no processes refer to the run directory; stdout:\n%s\nstderr:\n%s", out, w.stderr())
+				t.Fatalf("no processes hold the run's run.lock; stdout:\n%s\nstderr:\n%s", out, w.stderr())
 			}
 			return w
 		}
@@ -698,9 +699,11 @@ func waitDone(t *testing.T, w *wrapper) {
 	}
 }
 
-// assertStopped checks claim 3.4's after-state: no process that referred to
-// the run (the postmaster, its children and valkey) is alive, the ports refuse
-// connections, and the run directory is gone.
+// assertStopped checks claim 3.4's after-state: no process that held the
+// run's run.lock (the postmaster, its children and valkey) is alive, the ports
+// refuse connections, and the run directory is gone. Requiring both a
+// postgres and a valkey among the holders proves the real binaries keep the
+// inherited descriptor, the identity cleanup relies on.
 func assertStopped(t *testing.T, w *wrapper) {
 	t.Helper()
 	var pg, vk bool
@@ -709,7 +712,7 @@ func assertStopped(t *testing.T, w *wrapper) {
 		vk = vk || strings.HasSuffix(p.exe, "/bin/valkey-server")
 	}
 	if !pg || !vk {
-		t.Fatalf("expected a postgres and a valkey process referring to the run, got %v", w.procs)
+		t.Fatalf("expected a postgres and a valkey process holding the run's run.lock, got %v", w.procs)
 	}
 	for _, p := range w.procs {
 		if pidAlive(p.pid) {
@@ -873,9 +876,9 @@ func TestSweepStaleRuns(t *testing.T) {
 		}
 	}
 
-	// Same-user processes that refer to the stale run but are not its
-	// services: one standing in the run directory, one following its
-	// postgres.log. The sweep stops the services and never signals these.
+	// Same-user processes that refer to the stale run by path but do not
+	// hold its run.lock: one standing in the run directory, one following
+	// its postgres.log. The sweep stops the services and never signals these.
 	decoys := map[string]*exec.Cmd{
 		"standing in the stale run directory": exec.Command("sleep", "120"),
 		"following its postgres.log":          exec.Command("tail", "-f", filepath.Join(stale.dir, "postgres.log")),
@@ -892,6 +895,15 @@ func TestSweepStaleRuns(t *testing.T) {
 		if left := procsReferring(t, stale.dir); !strings.Contains(strings.Join(left, "\n"), strconv.Itoa(c.Process.Pid)+" ") {
 			t.Fatalf("%s: the decoy does not refer to the stale run; the case proves nothing: %v", name, left)
 		}
+	}
+
+	// An independently started copy of the same pinned valkey-server, its
+	// working directory and --dir the stale run directory, on its own port,
+	// holding no run.lock descriptor: same binary and same paths as a
+	// service of the stale run, yet not one of its processes.
+	indep, indepAddr := startIndependentValkey(t, stale.dir)
+	if left := procsReferring(t, stale.dir); !strings.Contains(strings.Join(left, "\n"), strconv.Itoa(indep.Process.Pid)+" ") {
+		t.Fatalf("the independent valkey does not refer to the stale run; the case proves nothing: %v", left)
 	}
 
 	next := startWrapper(t, tmp, "exit0", false)
@@ -913,6 +925,11 @@ func TestSweepStaleRuns(t *testing.T) {
 			t.Errorf("%s: a same-user process that is not a service of the stale run was signalled", name)
 		}
 	}
+	if !pidAlive(indep.Process.Pid) {
+		t.Error("an independently started valkey-server naming the stale run was signalled")
+	} else if got := valkeyCmd(t, indepAddr, "PING"); got != "+PONG\r\n" {
+		t.Errorf("the independent valkey after the sweep: %q", got)
+	}
 	for _, p := range live.procs {
 		if !pidAlive(p.pid) {
 			t.Errorf("live run's pid %d (%s) was stopped", p.pid, p.exe)
@@ -928,6 +945,44 @@ func TestSweepStaleRuns(t *testing.T) {
 	_ = live.cmd.Process.Signal(syscall.SIGTERM)
 	waitDone(t, live)
 	assertStopped(t, live)
+}
+
+// startIndependentValkey starts the pinned valkey-server of the repo cache
+// from Go, with cwd and --dir set to dir, on a free loopback port, and waits
+// until it answers PING. It inherits no run.lock descriptor.
+func startIndependentValkey(t *testing.T, dir string) (*exec.Cmd, string) {
+	t.Helper()
+	r := runBash(t, `c="$LOCAL_SERVICES_LIB_DIR/../.local/cache"; extract_archives "$c" >&2 || exit 1; echo "$LS_VALKEY_HOME/bin/valkey-server"`, "TMPDIR="+t.TempDir())
+	if r.exit != 0 {
+		t.Fatalf("no pinned valkey-server: %s", r.stderr)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+	l.Close()
+	c := exec.Command(strings.TrimSpace(r.stdout), "--port", port, "--bind", "127.0.0.1",
+		"--save", "", "--appendonly", "no", "--dir", dir)
+	c.Dir = dir
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Process.Kill(); _, _ = c.Process.Wait() })
+	addr := "127.0.0.1:" + port
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+			conn.Close()
+			if got := valkeyCmd(t, addr, "PING"); got == "+PONG\r\n" {
+				return c, addr
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the independent valkey did not answer PING on %s", addr)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // Claim 3.8: a Valkey that cannot start fails the start by name and the

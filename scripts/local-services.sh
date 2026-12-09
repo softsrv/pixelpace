@@ -41,9 +41,9 @@ LOCAL_SERVICES_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The directory of the current run; set by start_local_services, read by
 # stop_local_services.
 LOCAL_SERVICES_RUN_DIR=""
-# The caller's working directory, saved while start_local_services stands in
-# the run directory to launch a service.
-LOCAL_SERVICES_CALLER_PWD=""
+# The descriptor this shell holds on the run's run.lock while it launches a
+# service (run_lock_open); empty when none is open.
+LOCAL_SERVICES_LOCK_FD=""
 
 # --- download -----------------------------------------------------------------
 
@@ -155,96 +155,100 @@ run_base() {
     return 1
   }
 }
-# is_service_exe PATH: PATH (a resolved /proc/<pid>/exe) is a binary this
-# library installs from a verified archive and launches: bin/postgres or
-# bin/pg_ctl of the pinned Postgres tree, or bin/valkey-server of the pinned
-# Valkey tree, in whichever cache the run used.
-is_service_exe() {
-  case "$1" in
-    */"postgres-${PG_VERSION}-${PG_JAR_SHA256:0:12}"/bin/postgres | \
-      */"postgres-${PG_VERSION}-${PG_JAR_SHA256:0:12}"/bin/pg_ctl | \
-      */"valkey-${VALKEY_VERSION}-${VALKEY_SHA256:0:12}"/bin/valkey-server) return 0 ;;
-  esac
-  return 1
+
+# --- run identity -------------------------------------------------------------
+#
+# A run's processes are the processes that hold its run.lock open. The file is
+# created in the run directory before the run becomes visible; the owner shell
+# opens it on a descriptor immediately before each launch and closes it right
+# after, so every launched process (pg_ctl, the postmaster and its children,
+# valkey-server, and a launcher killed before it reaches exec) inherits it at
+# fork, and nothing the owner starts later (go test, probes, sleep) carries
+# it. A process that only names the run directory, stands in it or reads its
+# files does not hold the descriptor and is never a run's process.
+
+# run_lock_open DIR: open DIR/run.lock on a descriptor of this shell.
+run_lock_open() {
+  run_lock_close
+  exec {LOCAL_SERVICES_LOCK_FD}<"$1/run.lock" || {
+    LOCAL_SERVICES_LOCK_FD=""
+    echo "Error: cannot open the run lock $1/run.lock" >&2
+    return 1
+  }
 }
 
-# run_dir_pids DIR: the pids, one per line, of this user's live service
-# processes of the run directory DIR. A process qualifies only if both hold:
-#   (a) its executable (/proc/<pid>/exe) is_service_exe: a postgres, pg_ctl
-#       or valkey-server this library installed, never a shell, an editor or
-#       a `tail` a person runs on the run's files;
-#   (b) it refers to DIR: an argument naming DIR or a path under it
-#       (/proc/<pid>/cmdline), or a working directory at or under it, deleted
-#       or not (/proc/<pid>/cwd).
-# The calling shell is left out. A launch that has forked and not exec'd yet
-# fails (a), and is stopped by stop_run_dir removing DIR: the program it then
-# execs is given paths under DIR and cannot start without them.
-run_dir_pids() {
-  local dir="$1" real p pid link arg hit exe
-  local -A cwd_of=()
-  local -a args
-  # The kernel shows a working directory with symlinks resolved.
-  real="$(cd "$dir" 2>/dev/null && pwd -P)" || real="$dir"
-  while IFS=$'\t' read -r p link; do
-    cwd_of["${p#/proc/}"]="$link"
-  done < <(find /proc -mindepth 2 -maxdepth 2 -name cwd -user "$(id -u)" -printf '%h\t%l\n' 2>/dev/null)
-  for p in /proc/[0-9]*; do
-    pid="${p#/proc/}"
+# run_lock_close: close the descriptor run_lock_open opened, if one is open.
+run_lock_close() {
+  if [ -n "${LOCAL_SERVICES_LOCK_FD:-}" ]; then
+    exec {LOCAL_SERVICES_LOCK_FD}<&-
+    LOCAL_SERVICES_LOCK_FD=""
+  fi
+  return 0
+}
+
+# run_lock_id DIR: the device:inode of DIR/run.lock, the run's identity.
+run_lock_id() {
+  stat -c '%d:%i' "$1/run.lock"
+}
+
+# run_holder_pids DIR ID: the pids, one per line, of this user's live
+# processes (zombies excluded, this shell excluded) holding an open descriptor
+# on the file whose device:inode is ID, the run.lock of DIR. Descriptors are
+# compared by the device and inode of the file they are open on, never by a
+# path, so a removed run.lock is still matched while a holder keeps it open.
+run_holder_pids() {
+  local id="$2" dev ino fddir fdev pid
+  local -A seen=()
+  dev="${id%%:*}" ino="${id##*:}"
+  if [ -z "$dev" ] || [ -z "$ino" ] || [ "$dev" = "$id" ]; then
+    echo "Error: bad run lock id '$id' for $1" >&2
+    return 1
+  fi
+  while read -r fddir fdev; do
+    [ "$fdev" = "$dev" ] || continue
+    pid="${fddir#/proc/}"
+    pid="${pid%/fd}"
+    [ -z "${seen[$pid]-}" ] || continue
+    seen[$pid]=1
     [ "$pid" != "$$" ] && [ "$pid" != "$BASHPID" ] || continue
-    [ -O "$p" ] || continue
-    exe="$(readlink "$p/exe" 2>/dev/null)" || continue
-    is_service_exe "${exe% (deleted)}" || continue
-    hit=0
-    case "${cwd_of[$pid]-}" in
-      "$dir" | "$dir"/* | "$dir (deleted)" | "$real" | "$real"/* | "$real (deleted)") hit=1 ;;
-    esac
-    if [ "$hit" -eq 0 ]; then
-      args=()
-      mapfile -d '' args 2>/dev/null <"$p/cmdline" || continue
-      for arg in ${args[@]+"${args[@]}"}; do
-        case "$arg" in
-          "$dir" | *"$dir"/*)
-            hit=1
-            break
-            ;;
-        esac
-      done
-    fi
-    if [ "$hit" -eq 1 ] && pid_alive "$pid"; then
-      echo "$pid"
-    fi
-  done
+    [ -O "/proc/$pid" ] || continue
+    pid_alive "$pid" && echo "$pid"
+  done < <(find -L /proc/[0-9]*/fd -mindepth 1 -maxdepth 1 -inum "$ino" -printf '%h %D\n' 2>/dev/null)
+  return 0
 }
 
 # STOP_RUN_DIR_ROUNDS: how many scans stop_run_dir makes before it gives up.
 STOP_RUN_DIR_ROUNDS=6
 
-# stop_run_dir DIR: stop every process that refers to DIR (run_dir_pids),
-# then remove DIR, then scan again; repeat until a scan finds none, within
-# STOP_RUN_DIR_ROUNDS rounds. The first round asks politely (INT, a fast
-# shutdown, to a postmaster; TERM to anything that is not a postmaster's
-# child, which its postmaster stops) and waits up to 10s; later rounds KILL
-# and wait up to 10s for the processes to go.
-# DIR is removed only once no process refers to it. Returns 1, naming DIR and
-# the pids left, when the rounds are spent.
+# stop_run_dir DIR: stop every process holding DIR's run.lock
+# (run_holder_pids), then remove DIR, within STOP_RUN_DIR_ROUNDS rounds. The
+# first round asks politely (INT, a fast shutdown, to a postmaster; TERM to
+# anything that is not a postmaster's child, which its postmaster stops) and
+# waits up to 10s; later rounds KILL and wait up to 10s for the processes to
+# go. No run.lock means nothing was ever launched for DIR: it is removed at
+# once. DIR is removed only once a scan finds no holder (then no launch can
+# start: only the owner shell launches, and it is gone or cleaning up).
+# Returns 1, naming DIR and the pids left, when the rounds are spent.
 stop_run_dir() {
-  local dir="$1" round pid ppid comm pcomm i alive
+  local dir="$1" id round pid ppid comm pcomm i alive
   local -a pids signalled
-  # This shell may have been interrupted while it stood in DIR to launch a
-  # service; step out so nothing it forks from here on refers to DIR.
-  case "$PWD" in
-    "$dir" | "$dir"/*) cd "${LOCAL_SERVICES_CALLER_PWD:-/}" 2>/dev/null || cd / ;;
-  esac
+  # This shell may have been interrupted mid-launch: never hold the lock
+  # while looking for its holders.
+  run_lock_close
+  if [ ! -e "$dir/run.lock" ]; then
+    rm -rf "$dir"
+    return 0
+  fi
+  # Read once, before anything is removed: the identity of every holder.
+  id="$(run_lock_id "$dir")" || {
+    echo "Error: cannot read the run lock of $dir" >&2
+    return 1
+  }
   for ((round = 1; round <= STOP_RUN_DIR_ROUNDS; round++)); do
-    mapfile -t pids < <(run_dir_pids "$dir")
+    mapfile -t pids < <(run_holder_pids "$dir" "$id")
     if [ "${#pids[@]}" -eq 0 ]; then
-      if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
-        return 0
-      fi
-      # Remove, then scan once more: a launch that raced this scan now finds
-      # its directory gone and fails, or is found by the next scan.
       rm -rf "$dir"
-      continue
+      return 0
     fi
     signalled=()
     for pid in "${pids[@]}"; do
@@ -286,7 +290,7 @@ stop_run_dir() {
       fi
     done
   done
-  echo "Error: could not stop the processes of run directory $dir within $STOP_RUN_DIR_ROUNDS rounds; still running: $(run_dir_pids "$dir" | tr '\n' ' ')" >&2
+  echo "Error: could not stop the processes of run directory $dir within $STOP_RUN_DIR_ROUNDS rounds; still running: $(run_holder_pids "$dir" "$id" | tr '\n' ' ')" >&2
   return 1
 }
 
@@ -301,7 +305,7 @@ stop_local_services() {
 
 # sweep_stale_runs: stop the services of earlier runs of this user whose owner
 # shell is gone (killed with SIGKILL, so no trap ran) and remove their run
-# directories, finding the services by run directory (run_dir_pids). A run
+# directories, finding the services by their run.lock (run_holder_pids). A run
 # whose owner shell is alive is never touched. Returns 1 if a stale run could
 # not be stopped.
 sweep_stale_runs() {
@@ -409,10 +413,15 @@ start_local_services() {
   }
   extract_archives "$cache" || return 1
 
-  # Create the run directory under a name the sweep ignores, record its owner,
+  # Create the run directory under a name the sweep ignores, record its owner
+  # and create its run.lock (the identity every launched process inherits),
   # then rename it: a concurrent sweep never sees a run with no owner.
   staging="$(mktemp -d "$base/pixelpace-it-new.XXXXXX")" || return 1
   printf '%s %s\n' "$$" "$(pid_starttime "$$")" >"$staging/owner"
+  : >"$staging/run.lock" || {
+    rm -rf "$staging"
+    return 1
+  }
   dir="$base/pixelpace-it.${staging##*.}"
   mv -T "$staging" "$dir" || {
     rm -rf "$staging"
@@ -441,33 +450,29 @@ fsync = off
 synchronous_commit = off
 full_page_writes = off
 CONF
-  # Name the run directory in every service from the moment it launches: each
-  # launch forks with this shell's working directory set to the run directory
-  # (so even a child that has not reached exec carries it in
-  # /proc/<pid>/cwd), and each program names the run directory in its
-  # arguments. No pid is recorded: cleanup (stop_run_dir) finds them all by
-  # the run directory, whatever moment a start was interrupted at.
-  LOCAL_SERVICES_CALLER_PWD="$PWD"
-  cd "$dir" || return 1
+  # Each launch forks while this shell holds the run.lock descriptor, so the
+  # launched process and everything it starts inherit it from the moment of
+  # fork, even one interrupted before exec. No pid is recorded: cleanup
+  # (stop_run_dir) finds them all as the holders of run.lock. The descriptor
+  # is closed right after, so later children of this shell never carry it.
+  run_lock_open "$dir" || return 1
   "$LS_PG_HOME/bin/pg_ctl" -D "$dir/pgdata" -o "-p $pg_port" -l "$dir/postgres.log" -w -t 60 start \
     >"$dir/pg_ctl.log" 2>&1 </dev/null || rc=$?
-  cd "$LOCAL_SERVICES_CALLER_PWD" || return 1
+  run_lock_close
   if [ "$rc" -ne 0 ]; then
     echo "Error: PostgreSQL did not become ready on port $pg_port within 60s:" >&2
     tail -n 20 "$dir/pg_ctl.log" "$dir/postgres.log" >&2 2>/dev/null
     return 1
   fi
 
-  # Valkey: in memory only. Its title is rewritten once it runs, so it is
-  # started under a name inside the run directory, and --dir (where it changes
-  # directory to) is inside it too.
+  # Valkey: in memory only, launched holding the run.lock descriptor.
   mkdir -p "$dir/valkey"
-  cd "$dir" || return 1
-  exec -a "$dir/valkey-server" "$LS_VALKEY_HOME/bin/valkey-server" --port "$valkey_port" --bind 127.0.0.1 \
+  run_lock_open "$dir" || return 1
+  "$LS_VALKEY_HOME/bin/valkey-server" --port "$valkey_port" --bind 127.0.0.1 \
     --save "" --appendonly no --dir "$dir/valkey" \
     >"$dir/valkey.log" 2>&1 </dev/null &
   pid=$!
-  cd "$LOCAL_SERVICES_CALLER_PWD" || return 1
+  run_lock_close
   ready=0
   for i in $(seq 1 "$attempts"); do
     sleep "$interval"

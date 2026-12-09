@@ -133,8 +133,9 @@ func startIn(t *testing.T, dir, name string, args ...string) *exec.Cmd {
 
 // fakeServiceExe copies the program src (looked up on PATH) to bin/NAME of
 // the pinned tree KIND ("pg" or "valkey") under a fresh cache, so a process
-// started from it has the /proc/<pid>/exe of a service this library
-// installs, whatever it does. A copy, not a link: the kernel resolves links.
+// started from it has the /proc/<pid>/exe and comm of a service this library
+// installs, whatever it does: the look-alike that path-based identity would
+// mistake for a run's service. A copy, not a link: the kernel resolves links.
 func fakeServiceExe(t *testing.T, kind, name, src string) string {
 	t.Helper()
 	r := runBash(t, `case "$KIND" in
@@ -164,46 +165,84 @@ esac`, "KIND="+kind)
 	return p
 }
 
-// Findings pg-unrecorded-during-start, valkey-recorded-before-exec and
-// run-path-is-not-process-identity, the class: cleanup signals a process only
-// if it runs a service binary this library installs (postgres, pg_ctl,
-// valkey-server of the pinned trees) AND refers to the run directory (working
-// directory, or an argument naming it). Every form a service can be in is
-// stopped, whatever signal it ignores; a same-user process that refers to the
-// run but runs anything else, or a service of another directory, is never
-// signalled; the directory goes only once no service refers to it, and a
-// spent bound fails by name.
-func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
-	requireLinuxProc(t)
-	base := t.TempDir()
-	dir := filepath.Join(base, "pixelpace-it.case")
+// makeRun creates a run directory at dir with its run.lock (and pgdata and a
+// postgres.log, as a real run has) and returns the lock's path.
+func makeRun(t *testing.T, dir string) string {
+	t.Helper()
 	if err := os.MkdirAll(filepath.Join(dir, "pgdata"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "postgres.log"), []byte("log\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "run.lock"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "run.lock")
+}
+
+// startHolder starts name args with its working directory at cwd, holding
+// the lock file on an inherited descriptor, as a process launched by
+// start_local_services holds its run's run.lock. The test process closes
+// its own copy at once, as the owner shell does after a launch: a holder
+// left in the test process would be signalled with the run.
+func startHolder(t *testing.T, lock, cwd, name string, args ...string) *exec.Cmd {
+	t.Helper()
+	f, err := os.Open(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c := exec.Command(name, args...)
+	c.Dir = cwd
+	c.ExtraFiles = []*os.File{f}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Process.Kill(); _, _ = c.Process.Wait() })
+	return c
+}
+
+// Findings pg-unrecorded-during-start, valkey-recorded-before-exec and
+// run-path-is-not-process-identity, the class: a run's processes are exactly
+// the processes holding its run.lock open (inherited at launch), compared by
+// device and inode, never by a path. Every holder is stopped, whatever its
+// name, whatever signal it ignores; a same-user process that only names the
+// run directory, stands in it, reads its files or runs the same pinned binary
+// there, or holds another run's lock, is never signalled; the directory goes
+// once no holder is left, and a spent bound fails by name.
+func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
+	requireLinuxProc(t)
+	base := t.TempDir()
+	dir := filepath.Join(base, "pixelpace-it.case")
+	lock := makeRun(t, dir)
+	other := filepath.Join(base, "pixelpace-it.casex")
+	otherLock := makeRun(t, other)
 	killReferring(t, dir)
+	killReferring(t, other)
 	postgres := fakeServiceExe(t, "pg", "postgres", "sleep")
 	pgCtl := fakeServiceExe(t, "pg", "pg_ctl", "bash")
 	valkey := fakeServiceExe(t, "valkey", "valkey-server", "bash")
-	services := map[string]*exec.Cmd{
+	holders := map[string]*exec.Cmd{
 		// A postmaster standing in the run directory.
-		"postgres standing in the run directory": startIn(t, dir, postgres, "120"),
-		// A postmaster's children: their cwd is pgdata, their title rewritten.
-		"postgres standing in a subdirectory": startIn(t, filepath.Join(dir, "pgdata"), postgres, "120"),
-		// Valkey started under a name inside the run directory, cwd elsewhere.
-		"valkey naming the run in its arguments": startIn(t, base, valkey, "-c", `while :; do sleep 0.2; done`, dir+"/valkey-server"),
-		// A service that ignores TERM is KILLed by a later round.
-		"pg_ctl ignoring TERM": startIn(t, dir, pgCtl, "-c", `trap "" TERM; while :; do sleep 0.2; done`),
+		"postgres standing in the run directory": startHolder(t, lock, dir, postgres, "120"),
+		// A postmaster's child: its cwd is pgdata.
+		"postgres standing in pgdata": startHolder(t, lock, filepath.Join(dir, "pgdata"), postgres, "120"),
+		// Valkey with its cwd elsewhere and no argument naming the run.
+		"valkey standing elsewhere": startHolder(t, lock, base, valkey, "-c", `while :; do sleep 0.2; done`),
+		// A holder that ignores TERM is KILLed by a later round.
+		"pg_ctl ignoring TERM": startHolder(t, lock, dir, pgCtl, "-c", `trap "" TERM; while :; do sleep 0.2; done`),
+		// A launch killed before exec: whatever it runs, it holds the lock.
+		"a plain sleep": startHolder(t, lock, base, "sleep", "120"),
 	}
-	notServices := map[string]*exec.Cmd{
-		// Same-user processes that refer to the run but run no service binary.
+	nonHolders := map[string]*exec.Cmd{
 		"a sleep standing in the run directory": startIn(t, dir, "sleep", "120"),
 		"a tail following postgres.log":         startIn(t, base, "tail", "-f", filepath.Join(dir, "postgres.log")),
 		"a shell naming the run in arguments":   startIn(t, base, "bash", "-c", `exec -a "$0" sleep 120`, dir+"/valkey-server"),
-		// A service binary of another directory whose name only starts with the run's.
-		"a service of a look-alike directory": startIn(t, base, valkey, "-c", `while :; do sleep 0.2; done`, dir+"x/valkey-server"),
+		// The same pinned binary path, standing in the run and naming it.
+		"the pinned valkey-server in the run naming it": startIn(t, dir, valkey, "-c", `while :; do sleep 0.2; done`, "--dir", dir),
+		// A holder of another run's lock under a look-alike directory.
+		"a holder of a look-alike run's lock": startHolder(t, otherLock, other, valkey, "-c", `while :; do sleep 0.2; done`, dir+"/valkey-server"),
 	}
 	time.Sleep(300 * time.Millisecond) // let each exec
 
@@ -211,7 +250,7 @@ func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
 	if r.exit != 0 {
 		t.Fatalf("exit = %d, stderr: %s", r.exit, r.stderr)
 	}
-	for name, c := range services {
+	for name, c := range holders {
 		if !waitGone(c, 10*time.Second) {
 			t.Errorf("%s: pid %d still runs after stop_run_dir", name, c.Process.Pid)
 		}
@@ -219,29 +258,48 @@ func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
 	if _, err := os.Stat(dir); err == nil {
 		t.Error("the run directory was not removed")
 	}
-	for name, c := range notServices {
+	for name, c := range nonHolders {
 		if !pidAlive(c.Process.Pid) {
-			t.Errorf("%s: pid %d is not a service of the run and was signalled", name, c.Process.Pid)
+			t.Errorf("%s: pid %d holds no lock of the run and was signalled", name, c.Process.Pid)
 		}
 	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("the look-alike run was touched: %v", err)
+	}
 
-	t.Run("a spent bound fails by name and keeps the directory", func(t *testing.T) {
-		d := filepath.Join(t.TempDir(), "pixelpace-it.stuck")
+	t.Run("no run.lock means no launch: the directory is removed", func(t *testing.T) {
+		d := filepath.Join(t.TempDir(), "pixelpace-it.nolock")
 		if err := os.Mkdir(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		bystander := startIn(t, d, valkey, "-c", `while :; do sleep 0.2; done`, d)
+		if r := runBash(t, `stop_run_dir "$DIR"`, "DIR="+d); r.exit != 0 {
+			t.Fatalf("exit = %d, stderr: %s", r.exit, r.stderr)
+		}
+		if _, err := os.Stat(d); err == nil {
+			t.Error("the directory was not removed")
+		}
+		if !pidAlive(bystander.Process.Pid) {
+			t.Error("a process standing in a lock-less run was signalled")
+		}
+	})
+
+	t.Run("a spent bound fails by name and keeps the directory", func(t *testing.T) {
+		d := filepath.Join(t.TempDir(), "pixelpace-it.stuck")
+		l := makeRun(t, d)
 		killReferring(t, d)
-		stuck := startIn(t, d, pgCtl, "-c", `trap "" TERM; while :; do sleep 0.2; done`)
+		stuck := startHolder(t, l, base, pgCtl, "-c", `trap "" TERM; while :; do sleep 0.2; done`)
 		time.Sleep(200 * time.Millisecond)
 		r := runBash(t, `STOP_RUN_DIR_ROUNDS=1; stop_run_dir "$DIR"`, "DIR="+d)
 		if r.exit == 0 {
-			t.Fatal("stop_run_dir returned 0 with a process still in the run")
+			t.Fatal("stop_run_dir returned 0 with a holder still running")
 		}
-		if !strings.Contains(r.stderr, d) || !strings.Contains(r.stderr, "within 1 rounds") {
-			t.Errorf("the error must name the directory and the bound: %q", r.stderr)
+		if !strings.Contains(r.stderr, d) || !strings.Contains(r.stderr, "within 1 rounds") ||
+			!strings.Contains(r.stderr, strconv.Itoa(stuck.Process.Pid)) {
+			t.Errorf("the error must name the directory, the bound and the pid: %q", r.stderr)
 		}
 		if _, err := os.Stat(d); err != nil {
-			t.Error("the directory was removed while a process still referred to it")
+			t.Error("the directory was removed while a holder still ran")
 		}
 		if !pidAlive(stuck.Process.Pid) {
 			t.Error("the stand-in died; the case proves nothing")
@@ -251,8 +309,8 @@ func TestStopRunDirFindsProcessesByRunDirectory(t *testing.T) {
 
 // Finding cleanup-wait-before-escalation, the class: stop_run_dir never
 // blocks in wait on a live child of the shell doing cleanup. The cleaning
-// shell itself launches each service as its own direct child (as
-// start_local_services launches Valkey), then one is stopped (SIGSTOP: TERM
+// shell itself launches each service as its own direct child holding the
+// run.lock (as start_local_services launches Valkey), then one is stopped (SIGSTOP: TERM
 // stays pending) or ignores TERM. Cleanup must KILL and reap each within the
 // shutdown budget (round 1's 10s wait, then round 2's KILL).
 func TestStopRunDirKillsAndReapsOwnLiveChildren(t *testing.T) {
@@ -265,10 +323,11 @@ func TestStopRunDirKillsAndReapsOwnLiveChildren(t *testing.T) {
 				t.Fatal(err)
 			}
 			killReferring(t, dir)
-			script := `cd "$DIR" || exit 1
-"$VALKEY" -c 'trap "" TERM; while :; do sleep 0.2; done' "$DIR/valkey-server" >/dev/null 2>&1 </dev/null &
+			script := `: >"$DIR/run.lock"
+run_lock_open "$DIR" || exit 1
+"$VALKEY" -c 'trap "" TERM; while :; do sleep 0.2; done' >/dev/null 2>&1 </dev/null &
 pid=$!
-cd / || exit 1
+run_lock_close
 sleep 0.3
 if [ "$FORM" = "stopped with SIGSTOP" ]; then kill -STOP "$pid"; fi
 echo "CHILD $pid"

@@ -315,3 +315,62 @@ func TestDecisionCitations(t *testing.T) {
 		})
 	}
 }
+
+const nodeTestGlob = "web/static/js/*.test.mjs"
+
+var nodeSuiteLine = regexp.MustCompile(`^node[ \t]+--test[ \t]+` + regexp.QuoteMeta(nodeTestGlob) + `([ \t]+#.*)?$`)
+
+func checkJavaScriptTestCommand(repo fs.FS, claude string) error {
+	files, err := fs.Glob(repo, nodeTestGlob)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("no JavaScript test files match %s", nodeTestGlob)
+	}
+	for _, block := range markdownSection(markdownBlocks(claude), "## Commands") {
+		if !block.fenced {
+			continue
+		}
+		switch block.info {
+		case "", "bash", "sh", "shell", "zsh":
+			for _, line := range block.lines {
+				if nodeSuiteLine.MatchString(strings.TrimSpace(line)) {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("CLAUDE.md Commands is missing a shell example for node --test %s", nodeTestGlob)
+}
+
+func TestJavaScriptTestCommand(t *testing.T) {
+	repo := os.DirFS("..")
+	claude := readDoc(t, repo, "CLAUDE.md")
+	if err := checkJavaScriptTestCommand(repo, claude); err != nil {
+		t.Fatal(err)
+	}
+	const invocation = "node --test " + nodeTestGlob
+	files, err := fs.Glob(repo, nodeTestGlob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, replacement, appendDoc string }{
+		{"removed", "", ""},
+		{"one file", "node --test " + files[0], ""},
+		{"prose only", "", "\nRun `" + invocation + "` to test.\n"},
+		{"another section only", "", "\n## Other section\n\n```bash\n" + invocation + "\n```\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := strings.ReplaceAll(claude, invocation, tc.replacement)
+			if tc.name == "prose only" {
+				changed = strings.Replace(changed, "## Commands\n", "## Commands\n"+tc.appendDoc, 1)
+			} else {
+				changed += tc.appendDoc
+			}
+			if err := checkJavaScriptTestCommand(repo, changed); err == nil || !strings.Contains(err.Error(), "CLAUDE.md Commands") {
+				t.Fatalf("want a missing suite command, got %v", err)
+			}
+		})
+	}
+}

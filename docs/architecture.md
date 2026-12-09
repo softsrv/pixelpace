@@ -7,16 +7,16 @@
 ```mermaid
 flowchart TD
     Multi[Multiplayer room created] --> Waiting[waiting]
-    Waiting -->|Guests toggle Ready; participants can leave| Waiting
+    Waiting -->|Toggle Ready or leave with others remaining| Waiting
     Waiting -->|Last participant leaves| Dissolved[dissolved]
     Waiting -->|Host starts with 2–8 participants and all guests Ready| Counting[counting_down]
     Solo[Solo time trial or warmup created] --> Counting
-    Counting --> Equipment[Wait for equipment; drop unready racers at timeout]
+    Counting --> Equipment[Wait for equipment and drop unready racers at timeout]
     Equipment -->|No racers remain| Dissolved
-    Equipment -->|Racers remain| Countdown[Reassign host if needed; schedule and wait out countdown]
+    Equipment -->|Racers remain| Countdown[Reassign host if needed, then wait out scheduled countdown]
     Counting -->|Reset multiplayer countdown| Waiting
     Counting -->|Reset solo countdown| Dissolved
-    Countdown -->|Room still counting_down; create race| Progress[in_progress]
+    Countdown -->|Create race if still counting_down| Progress[in_progress]
     Progress -->|Seed participants| Racing[Participant: racing]
     Racing -->|Distance target reached at settlement| Finisher[Participant: finished]
     Racing -->|Distance race: stale or unfinished at settlement| DNF[Participant: dnf]

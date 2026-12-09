@@ -276,6 +276,7 @@ func checkRepo(fsys fs.FS, cfg config) []string {
 	}
 	r := closure(fsys, mk, roots)
 	out = append(out, scanTools(fsys, mk, r, cfg)...)
+	out = append(out, scanFetch(fsys, mk, r, cfg)...)
 	out = append(out, checkServices(fsys, j, mk, targets, cfg)...)
 	out = append(out, checkUses(j, mk, cfg)...)
 	sort.Strings(out)

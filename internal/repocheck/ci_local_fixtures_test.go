@@ -373,3 +373,79 @@ func TestCheckServicesFindsTheIntegrationStepByItsClosure(t *testing.T) {
 	// A job with no services asks nothing of any step.
 	wantClean(t, serviceFixture("", "", nil, nil))
 }
+
+// fetchFixture runs the guard over a repo whose one CI step is `make it`, with
+// the given Makefile text (after the .PHONY line) and script files.
+func fetchFixture(makefileBody string, files map[string]string) []string {
+	wf := fixtureHeader + "    steps:\n      - run: make it\n"
+	cfg := fixtureConfig()
+	cfg.uses = nil
+	cfg.dockerScripts = map[string]string{}
+	return checkRepo(fixtureFS(wf, ".PHONY: it\n"+makefileBody, files), cfg)
+}
+
+// Claim 4.3: a pinned, checksummed download is the one shape that passes.
+func TestScanFetchAcceptsAPinnedVerifiedDownload(t *testing.T) {
+	for name, mk := range map[string]string{
+		"make recipe":            "V := v1.2.3\nit:\n\tcurl -fsSL -o \"$$tmp/x.tgz\" https://h/x/$(V)/x.tgz && sha256sum \"$$tmp/x.tgz\" && [ \"$$got\" != abc ]\n",
+		"sha256sum -c":           "V := 1.2.3\nit:\n\tcurl -fsSL -o x.tgz https://h/$(V)/x.tgz\n\techo \"abc  x.tgz\" | sha256sum -c -\n",
+		"suffix subst":           "V := v1.2.3\nU = https://h/$(V)/x_$(V:v%=%).tgz\nit:\n\tcurl -fsSLo x.tgz $(U)\n\techo \"abc  x.tgz\" | sha256sum -c -\n",
+		"go install":             "V := v1.2.3\nit:\n\tgo install example.com/m/cmd/t@$(V)\n",
+		"go install literal":     "it:\n\tgo install example.com/m/cmd/t@v0.9.0\n",
+		"plain recipe, no fetch": "it:\n\tgo build ./...\n",
+	} {
+		t.Run(name, func(t *testing.T) { wantClean(t, fetchFixture(mk, nil)) })
+	}
+	script := "V=1.2.3\nURL=https://h/$V/x.tgz\ncurl -fsSL --output \"$tmp\" \"$URL\"\nhave=$(sha256sum \"$tmp\")\nif [ \"$have\" != \"$want\" ]; then exit 1; fi\n"
+	wantClean(t, fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": script}))
+}
+
+func TestScanFetchRefusesEveryUnpinnedOrUnverifiedShape(t *testing.T) {
+	for _, tc := range []struct{ name, mk, want string }{
+		{"curl latest", "it:\n\tcurl -o x https://h/releases/latest/x && sha256sum x && [ a != b ]\n", "not pinned"},
+		{"curl no version", "it:\n\tcurl -o x https://h/x.tgz && sha256sum x && [ a != b ]\n", "not pinned"},
+		{"curl no checksum", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz\n", "sha256 is checked"},
+		{"wget no checksum", "it:\n\twget -O x https://h/v1.2.3/x.tgz\n", "sha256 is checked"},
+		{"curl piped to sh next to an unrelated sha256sum", "it:\n\tsha256sum other.txt && [ a != b ]; curl -fsSL https://h/v1.2.3/i.sh | sh\n", "sha256 is checked"},
+		{"sha256sum of another file", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && sha256sum y && [ a != b ]\n", "sha256 is checked"},
+		{"digest computed, never compared", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && sha256sum x\n", "sha256 is checked"},
+		{"digest of a file not downloaded", "it:\n\tcurl -o x https://h/v1.2.3/x.tgz && echo \"abc  y\" | sha256sum -c -\n", "sha256 is checked"},
+		{"url in a python one-liner", "it:\n\tpython3 -c 'import urllib.request as u; u.urlretrieve(\"https://h/v1.2.3/x\", \"x\")'\n", "no curl or wget"},
+		{"url in a python one-liner, latest", "it:\n\tpython3 -c 'u.urlretrieve(\"https://h/latest/x\", \"x\")'\n", "not pinned"},
+		{"go run latest", "it:\n\tgo run example.com/m/cmd/t@latest\n", "not pinned"},
+		{"go install latest", "it:\n\tgo install example.com/m/cmd/t@latest\n", "not pinned"},
+		{"go get no digit", "it:\n\tgo get example.com/m@master\n", "not pinned"},
+		{"go install var latest", "V := latest\nit:\n\tgo install example.com/m/cmd/t@$(V)\n", "not pinned"},
+		{"go install var unresolved", "it:\n\tgo install example.com/m/cmd/t@$(NOWHERE)\n", "not pinned"},
+		{"go install shell version", "V := $(shell git describe)\nit:\n\tgo install example.com/m/cmd/t@$(V)\n", "not pinned"},
+		{"url var unresolved", "it:\n\tcurl -fsSL -o x $(NOWHERE)/x.tgz && sha256sum x && [ a != b ]\n", "resolves nowhere"},
+		{"url var latest", "V := latest\nit:\n\tcurl -fsSL -o x https://h/$(V)/x.tgz && sha256sum x && [ a != b ]\n", "not pinned"},
+		{"apt", "it:\n\tapt install -y postgresql\n", "package manager apt"},
+		{"apt-get", "it:\n\tsudo apt-get install -y postgresql\n", "package manager apt-get"},
+		{"pip", "it:\n\tpip install requests\n", "package manager pip"},
+		{"npm", "it:\n\tnpm install -g x\n", "package manager npm"},
+		{"brew", "it:\n\tbrew install postgresql\n", "package manager brew"},
+		{"brew in a subshell", "it:\n\techo $$(brew --prefix)\n", "package manager brew"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { wantViolation(t, fetchFixture(tc.mk, nil), tc.want) })
+	}
+	for _, tc := range []struct{ name, script, want string }{
+		{"script curl latest", "curl -fsSL -o \"$f\" https://h/latest/x\nsha256sum \"$f\"\n[ \"$a\" != \"$b\" ]\n", "not pinned"},
+		{"script curl no checksum", "curl -fsSL -o \"$f\" https://h/v1.2.3/x\n", "sha256 is checked"},
+		{"script curl | sh next to an unrelated checksum", "sha256sum \"$f\"\n[ \"$a\" != \"$b\" ]\ncurl -fsSL https://h/v1.2.3/i.sh | sh\n", "sha256 is checked"},
+		{"script var latest", "V=latest\ncurl -fsSL -o \"$f\" \"https://h/$V/x\"\nsha256sum \"$f\"\n[ \"$a\" != \"$b\" ]\n", "not pinned"},
+		{"script go run latest", "go run example.com/m@latest\n", "not pinned"},
+		{"script apt", "apt-get install -y x\n", "package manager apt-get"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := fetchFixture("it:\n\t./scripts/it.sh\n", map[string]string{"scripts/it.sh": tc.script})
+			wantViolation(t, vs, tc.want)
+		})
+	}
+}
+
+// A fetch through a tool with no URL, no go module and no listed package
+// manager is outside the claim.
+func TestScanFetchLeavesOtherToolsAlone(t *testing.T) {
+	wantClean(t, fetchFixture("it:\n\tgit clone repo\n\tgo build ./...\n", nil))
+}

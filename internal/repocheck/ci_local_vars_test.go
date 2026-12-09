@@ -137,3 +137,60 @@ func substRef(val, from, to string) string {
 	}
 	return strings.Join(words, " ")
 }
+
+var shellAssignRe = regexp.MustCompile(`^\s*(?:export\s+|readonly\s+|local\s+|declare\s+(?:-[A-Za-z]+\s+)?)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
+
+// shellAssignments reads the plain NAME=value assignments of logical shell
+// lines: the last one of a name wins; a value built by a command substitution
+// is dyn.
+func shellAssignments(lines []string) map[string]string {
+	vars := map[string]string{}
+	for _, l := range lines {
+		m := shellAssignRe.FindStringSubmatch(l)
+		if m == nil || strings.HasPrefix(m[2], "(") {
+			continue
+		}
+		v := strings.TrimSpace(m[2])
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = v[1 : len(v)-1]
+		}
+		if strings.Contains(v, "$(") || strings.Contains(v, "`") {
+			v = dyn
+		}
+		vars[m[1]] = v
+	}
+	return vars
+}
+
+var shellRefRe = regexp.MustCompile(`\$(?:\{([A-Za-z_][A-Za-z0-9_]*)([^}]*)\}|([A-Za-z_][A-Za-z0-9_]*)|[@*#?!$0-9-])`)
+
+// expandShell expands $NAME and ${NAME} with the script's own assignments; a
+// parameter with an operator (${X:-d}) or a special parameter is dyn, a name
+// assigned nowhere is unresolved.
+func expandShell(s string, vars map[string]string) (string, []string) {
+	var unresolved []string
+	var walk func(s string, depth int) string
+	walk = func(s string, depth int) string {
+		return shellRefRe.ReplaceAllStringFunc(s, func(ref string) string {
+			m := shellRefRe.FindStringSubmatch(ref)
+			name, op := m[1], m[2]
+			if name == "" {
+				name = m[3]
+			}
+			if name == "" || op != "" {
+				return dyn
+			}
+			v, ok := vars[name]
+			switch {
+			case !ok:
+				unresolved = append(unresolved, name)
+				return ""
+			case depth > 8:
+				unresolved = append(unresolved, name)
+				return ""
+			}
+			return walk(v, depth+1)
+		})
+	}
+	return walk(s, 0), unresolved
+}

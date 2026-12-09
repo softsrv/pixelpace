@@ -19,7 +19,7 @@ type makefile struct {
 }
 
 var (
-	makeVarRe    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)[ \t]*(:::?=|\?=|\+=|=)[ \t]*(.*)$`)
+	makeVarRe    = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)[ \t]*(:{1,3}=|\?=|\+=|=)[ \t]*(.*)$`)
 	makeTargetRe = regexp.MustCompile(`^([A-Za-z0-9_][A-Za-z0-9_. -]*?)[ \t]*:(?:[ \t]*([^=].*))?$`)
 )
 

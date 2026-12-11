@@ -59,7 +59,12 @@ Before running `make dev`, make sure you have:
 
 [deploy/docker-compose.yml](deploy/docker-compose.yml) runs the published `trriplejay/pixelpace` image with a private Valkey for live race updates. Postgres is external. (The repo-root `compose.yaml` is the development stack.) Run the commands below from the repo root; the file's relative paths resolve against `deploy/`, so it still reads the repo-root `.env` and `db/migrations`.
 
-1. Create `.env` from `.env.example`. Use your hosted `DATABASE_URL`, `APP_ENV=production` and the public HTTPS origin as `APP_BASE_URL`. Set `VALKEY_ADDR=valkey:6379` to use the Valkey that compose starts. Compose mounts the file read-only at `/config/.env`, where the app reads it; on Linux, make it readable by uid 65532, the user the app runs as. To use a file other than the repo-root `.env`, set `PIXELPACE_CONFIG=/path/to/file`; the `migrate` service reads `DATABASE_URL` from the same file. Also set `PIXELPACE_SYSLOG_ADDRESS` (see Logs below) in your shell or `deploy/.env`; every compose command on this file needs it.
+1. Create `.env` from `.env.example`. Use your hosted `DATABASE_URL`, `APP_ENV=production` and the public HTTPS origin as `APP_BASE_URL`. Set `VALKEY_ADDR=valkey:6379` to use the Valkey that compose starts. Compose mounts the file read-only at `/config/.env`, where the app reads it; on Linux, make it readable by uid 65532, the user the app runs as. To use a file other than the repo-root `.env`, set `PIXELPACE_CONFIG=/path/to/file`; the `migrate` service reads `DATABASE_URL` from the same file. Also set `PIXELPACE_SYSLOG_ADDRESS` (see Logs below) in your shell or `deploy/.env`; every compose command on this file needs it. The commands below export it in the shell, for example:
+
+   ```sh
+   export PIXELPACE_SYSLOG_ADDRESS=192.0.2.10:514
+   ```
+
 2. Apply migrations (they never run on startup):
 
    ```sh
@@ -72,12 +77,17 @@ Before running `make dev`, make sure you have:
    docker compose -f deploy/docker-compose.yml up -d
    ```
 
-The app listens on `127.0.0.1:8080`, for a reverse proxy on the same host that serves HTTPS. Web Bluetooth and the production login cookies both require HTTPS. `APP_PORT` changes the port; `APP_BIND=0.0.0.0` exposes it on all interfaces. `PIXELPACE_TAG` pins an image tag such as `sha-6a7d038`, and `docker compose -f deploy/docker-compose.yml build` builds the image from this checkout instead. Set these in your shell: compose looks for a `.env` of its own in `deploy/`, not the repo root.
+The app listens on `127.0.0.1:8080`, for a reverse proxy on the same host that serves HTTPS. Web Bluetooth and the production login cookies both require HTTPS. `APP_PORT` changes the port; `APP_BIND=0.0.0.0` exposes it on all interfaces. `PIXELPACE_TAG` pins an image tag such as `sha-6a7d038`, and `docker compose -f deploy/docker-compose.yml build` builds the image from this checkout instead. Set these in your shell: a value exported in the shell takes precedence over any `.env` file compose reads. Which `.env` compose reads for these variables by default differs between Compose versions; to keep them in a file, put them in `deploy/.env` and add `--env-file deploy/.env` to every command on this file.
 
-To update: `export PIXELPACE_SYSLOG_ADDRESS=<host:port>` first, then `docker compose -f deploy/docker-compose.yml pull && docker compose -f deploy/docker-compose.yml run --rm migrate && docker compose -f deploy/docker-compose.yml up -d`.
+To update (with your syslog server's address in place of the example):
+
+```sh
+export PIXELPACE_SYSLOG_ADDRESS=192.0.2.10:514
+docker compose -f deploy/docker-compose.yml pull && docker compose -f deploy/docker-compose.yml run --rm migrate && docker compose -f deploy/docker-compose.yml up -d
+```
 
 ### Logs
 
-Every service in the deploy file (the app, Valkey and the one-off `migrate`) sends its logs to one syslog server, tagged `pixelpace/<container name>`. Set `PIXELPACE_SYSLOG_ADDRESS` to the server's `host:port`, for example `192.0.2.10:514`, in your shell or `deploy/.env` (compose reads those, not the repo-root `.env`). The deploy file adds the `udp://` scheme itself. Because the variable is required, compose refuses to run any command on this file (`up`, `run`, `pull`, `config`, `down`, `ps`) until it is set. Use an IPv4 address or a resolvable hostname; an IPv6 address needs brackets, such as `[2001:db8::1]:514`.
+Every service in the deploy file (the app, Valkey and the one-off `migrate`) sends its logs to one syslog server, tagged `pixelpace/<container name>`. Set `PIXELPACE_SYSLOG_ADDRESS` to the server's `host:port`, for example `192.0.2.10:514`, in your shell or `deploy/.env`. A value exported in the shell takes precedence over any `.env` file. If you keep it in `deploy/.env` instead, add `--env-file deploy/.env` to every command on this file (for example `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d`), so compose reads that file and not another `.env` it may find by default. The deploy file adds the `udp://` scheme itself. Because the variable is required, compose refuses to run any command on this file (`up`, `run`, `pull`, `config`, `down`, `ps`) until it is set. Use an IPv4 address or a resolvable hostname; an IPv6 address needs brackets, such as `[2001:db8::1]:514`.
 
 Delivery is meant to be best-effort: the file sets UDP and non-blocking mode with a bounded 4 MB buffer, so a slow or dead log server is not expected to stall a container, and messages can be lost on the network. A hostname that cannot be resolved still stops a container from starting. Request logs include visitors' IP addresses and browsers, and UDP syslog is unencrypted, so send them only over a network you trust. `docker logs` is expected to keep working as a best-effort local copy. `deploy/deploy_test.go` runs in CI and fails if any service in the deploy file lacks this setting.

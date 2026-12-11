@@ -174,13 +174,19 @@ func mutate(doc, old, repl string) string {
 
 func TestLoggingVariableDocumented(t *testing.T) {
 	const v = "PIXELPACE_SYSLOG_ADDRESS"
+	// forbids: a placeholder assigned in a shell command is not copyable
+	// (`<…>` is a redirection), and no doc may claim compose never reads the
+	// repo-root .env: which .env it reads by default varies by version, so the
+	// docs select deploy/.env explicitly instead.
+	forbids := []string{v + "=<", "not the repo-root", "not this file"}
 	tests := []struct {
 		file  string
 		wants []string
 	}{
-		{"../README.md", []string{v, "shell or `deploy/.env`", "`host:port`"}},
-		{"../.env.example", []string{v, "shell or deploy/.env", "host:port"}},
-		{"../CLAUDE.md", []string{v}},
+		{"../README.md", []string{v, "shell or `deploy/.env`", "`host:port`", "export " + v + "=192.0.2.10:514", "--env-file deploy/.env"}},
+		{"../.env.example", []string{v, "shell or deploy/.env", "host:port", "--env-file deploy/.env"}},
+		{"../CLAUDE.md", []string{v, "--env-file deploy/.env"}},
+		{composeFile, []string{v, "--env-file deploy/.env"}},
 	}
 	for _, tt := range tests {
 		b, err := os.ReadFile(tt.file)
@@ -190,6 +196,11 @@ func TestLoggingVariableDocumented(t *testing.T) {
 		for _, want := range tt.wants {
 			if !strings.Contains(string(b), want) {
 				t.Errorf("%s does not contain %q", tt.file, want)
+			}
+		}
+		for _, bad := range forbids {
+			if strings.Contains(string(b), bad) {
+				t.Errorf("%s contains %q", tt.file, bad)
 			}
 		}
 	}

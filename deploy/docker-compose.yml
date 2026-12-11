@@ -9,6 +9,20 @@
 #   docker compose -f deploy/docker-compose.yml run --rm migrate
 #
 # then start everything with `docker compose -f deploy/docker-compose.yml up -d`.
+#
+# Logs: every service sends its output to the one syslog endpoint named by
+# PIXELPACE_SYSLOG_ADDRESS (host:port, set in the shell or deploy/.env). Compose
+# refuses to run any command without it. Delivery is UDP and non-blocking, so a
+# slow or dead log server cannot stall a container; messages may be lost.
+# deploy/deploy_test.go fails the build when a service lacks this setting.
+x-logging: &logging
+  driver: syslog
+  options:
+    syslog-address: "udp://${PIXELPACE_SYSLOG_ADDRESS:?set PIXELPACE_SYSLOG_ADDRESS to host:port of your syslog server}"
+    tag: "pixelpace/{{.Name}}"
+    mode: non-blocking
+    max-buffer-size: 4m
+
 services:
   app:
     image: trriplejay/pixelpace:${PIXELPACE_TAG:-latest}
@@ -32,6 +46,7 @@ services:
     # The app drains in-flight requests and race starts for up to 30s.
     stop_grace_period: 35s
     restart: unless-stopped
+    logging: *logging
 
   # Pub/sub only: the app stores nothing in Valkey, so persistence is off and
   # the port is reachable only from the app.
@@ -44,6 +59,7 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
+    logging: *logging
 
   # One-off: docker compose run --rm migrate [up|down 1|version]
   migrate:
@@ -55,3 +71,4 @@ services:
       - ../db/migrations:/migrations:ro
     entrypoint: ["sh", "-c", 'exec migrate -path /migrations -database "$$DATABASE_URL" "$$@"', "migrate"]
     command: ["up"]
+    logging: *logging

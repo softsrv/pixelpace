@@ -8,14 +8,15 @@
 // request cannot loosen its own limit; only when the base holds no config at
 // all (the pull request that introduces it) is the head's copy used. A path is
 // excluded only by a config entry: file content is never read to decide it,
-// and every counted file counts its real added and deleted lines (a --text
-// patch), even when git would call it binary. The tool itself
+// and every counted file counts its real added and deleted lines, even when
+// git would call it binary by its content. The tool itself
 // reads no environment variable except PATH (passed on to git) and takes only
 // the flags -base, -head and -config.
 //
 // The diff and the config are read through a sealed repository (see
 // sealedRepo), a scratch repository whose git commands get a reduced
-// environment (PATH plus fixed settings), so no .gitattributes, diff driver,
+// environment (PATH plus fixed settings) and whose info/attributes says
+// "* diff", so no .gitattributes, diff driver,
 // textconv or git config that the pull request or the checkout supplies
 // changes how lines are counted. Only that scratch repository is isolated: the
 // helper that locates the object store and resolves -base and -head (git)
@@ -55,13 +56,10 @@ type Config struct {
 	Exclude  []string `json:"exclude"`
 }
 
-// FileStat is one changed path of a diff. Binary records that git's numstat
-// called binary ("-\t-"); diff then sets Lines from the --text patch, so it
-// never lowers the count.
+// FileStat is one changed path of a diff and its added plus deleted lines.
 type FileStat struct {
-	Path   string
-	Lines  int
-	Binary bool
+	Path  string
+	Lines int
 }
 
 // Result is the measured diff: counted totals and every excluded path.
@@ -115,10 +113,10 @@ func excluded(cfg Config, p string) bool {
 }
 
 // ParseNumstat parses the output of `git diff --numstat -z`. A rename record
-// ("a\td\t\0old\0new\0") yields one stat under the new path; a binary record
-// ("-\t-\tpath\0") yields a stat marked Binary whose Lines the caller must
-// fill from a --text patch (see withPatchLines). A malformed record is an
-// error, never skipped.
+// ("a\td\t\0old\0new\0") yields one stat under the new path. A binary record
+// ("-\t-\tpath\0") means git withheld the file's lines; the sealed repository
+// makes git count every file as text, so it is an error naming the path, never
+// 0 lines. A malformed record is an error, never skipped.
 func ParseNumstat(out []byte) ([]FileStat, error) {
 	var stats []FileStat
 	toks := strings.Split(string(out), "\x00")
@@ -138,18 +136,15 @@ func ParseNumstat(out []byte) ([]FileStat, error) {
 			p = toks[i+2]
 			i += 2
 		}
-		st := FileStat{Path: p}
 		if parts[0] == "-" && parts[1] == "-" {
-			st.Binary = true
-		} else {
-			add, errA := strconv.Atoi(parts[0])
-			del, errD := strconv.Atoi(parts[1])
-			if errA != nil || errD != nil || add < 0 || del < 0 {
-				return nil, fmt.Errorf("malformed numstat counts in record %q", toks[i])
-			}
-			st.Lines = add + del
+			return nil, fmt.Errorf("git withheld the line counts of %s (numstat -\t-); refusing to count it as 0 lines", p)
 		}
-		stats = append(stats, st)
+		add, errA := strconv.Atoi(parts[0])
+		del, errD := strconv.Atoi(parts[1])
+		if errA != nil || errD != nil || add < 0 || del < 0 {
+			return nil, fmt.Errorf("malformed numstat counts in record %q", toks[i])
+		}
+		stats = append(stats, FileStat{Path: p, Lines: add + del})
 	}
 	return stats, nil
 }
@@ -222,13 +217,13 @@ func resolve(label, rev string) (string, error) {
 // sealedRepo reads the objects of the working directory's repository through
 // a fresh, empty bare repository that borrows them as an alternate object
 // store. Git commands run there, under a reduced environment (PATH, a HOME in
-// the scratch directory and fixed settings), see no work tree, no
-// .gitattributes, no info/attributes, no repo-local, global or system config
-// and no replace refs, so neither the pull request's tree nor the checkout's
-// config can shape the diff or config content they read:
-// binary detection cannot zero a file's lines (they come from a --text
-// patch), renames are found with
-// the tool's own -M, and no diff driver or textconv can run.
+// the scratch directory and fixed settings), see no work tree (so no
+// .gitattributes of the pull request's tree), no repo-local, global or system
+// config and no replace refs, so neither the pull request's tree nor the
+// checkout's config can shape the diff or config content they read. Its own
+// info/attributes holds "* diff", which makes numstat count every file as
+// text: binary detection by content cannot zero a file's lines. Renames are
+// found with the tool's own -M, and no diff driver or textconv can run.
 type sealedRepo struct {
 	dir string
 	env []string
@@ -259,6 +254,15 @@ func newSealedRepo() (*sealedRepo, error) {
 		s.close()
 		return nil, fmt.Errorf("cannot create a scratch repository: %w", err)
 	}
+	attrDir := filepath.Join(gitDir, "info")
+	if err := os.MkdirAll(attrDir, 0o755); err != nil {
+		s.close()
+		return nil, fmt.Errorf("cannot write the scratch repository's attributes: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(attrDir, "attributes"), []byte("* diff\n"), 0o644); err != nil {
+		s.close()
+		return nil, fmt.Errorf("cannot write the scratch repository's attributes: %w", err)
+	}
 	info := filepath.Join(gitDir, "objects", "info")
 	if err := os.MkdirAll(info, 0o755); err != nil {
 		s.close()
@@ -276,82 +280,16 @@ func (s *sealedRepo) git(args ...string) ([]byte, error) { return runGit(s.env, 
 
 func (s *sealedRepo) close() { _ = os.RemoveAll(s.dir) }
 
-// PatchLineCounts counts, for each file section of a `git diff -p -U0`
-// patch, the added plus deleted lines inside its hunks, in patch order. A
-// section is opened by a "diff --git " line (a content line always starts
-// with +, - or \, so it can never open one); a header repeating the one just
-// before it (a type change, which git patches as delete plus add but numstat
-// lists once) continues the same file. A "Binary files" line means git
-// withheld the lines and is an error, never zero.
-func PatchLineCounts(out []byte) ([]int, error) {
-	var counts []int
-	inHunk := false
-	prevHeader := ""
-	for _, ln := range strings.Split(string(out), "\n") {
-		switch {
-		case strings.HasPrefix(ln, "diff --git "):
-			if ln != prevHeader {
-				counts = append(counts, 0)
-			}
-			prevHeader = ln
-			inHunk = false
-		case len(counts) == 0:
-			if ln != "" {
-				return nil, fmt.Errorf("malformed patch: %q before the first file", ln)
-			}
-		case strings.HasPrefix(ln, "@@"):
-			inHunk = true
-		case inHunk && (strings.HasPrefix(ln, "+") || strings.HasPrefix(ln, "-")):
-			counts[len(counts)-1]++
-		case !inHunk && strings.HasPrefix(ln, "Binary files "):
-			return nil, fmt.Errorf("git withheld the lines of a file: %q", ln)
-		}
-	}
-	return counts, nil
-}
-
-// withPatchLines sets every stat's Lines from the patch's count for it, so
-// git's content-based binary call ("-\t-") never lowers a file to 0 lines.
-// The two lists come from the same diff in the same order; a count that
-// differs from a text record's numstat, or a different number of files, is
-// an error.
-func withPatchLines(stats []FileStat, counts []int) ([]FileStat, error) {
-	if len(stats) != len(counts) {
-		return nil, fmt.Errorf("numstat lists %d files but the patch %d", len(stats), len(counts))
-	}
-	out := make([]FileStat, len(stats))
-	for i, s := range stats {
-		if !s.Binary && s.Lines != counts[i] {
-			return nil, fmt.Errorf("%s: numstat counts %d lines but the patch %d", s.Path, s.Lines, counts[i])
-		}
-		s.Lines = counts[i]
-		out[i] = s
-	}
-	return out, nil
-}
-
-// diff returns the changed paths between two commits; renames count once.
-// Paths come from numstat; every file's lines come from a --text patch, so a
-// file git calls binary by its content still counts its real lines.
+// diff returns the changed paths between two commits and their lines, from
+// numstat alone: a rename counts once under its new path, and the sealed
+// repository's info/attributes ("* diff") makes git count every file as
+// text, so content git would call binary still counts its real lines.
 func (s *sealedRepo) diff(base, head string) ([]FileStat, error) {
-	common := []string{"-r", "-M", "--no-textconv", "--no-ext-diff", "--no-color"}
-	out, err := s.git(append(append([]string{"diff-tree", "--numstat", "-z"}, common...), base, head, "--")...)
+	out, err := s.git("diff-tree", "--numstat", "-z", "-r", "-M", "--no-textconv", "--no-ext-diff", "--no-color", base, head, "--")
 	if err != nil {
 		return nil, fmt.Errorf("cannot compute the diff %s..%s: %w", base, head, err)
 	}
-	stats, err := ParseNumstat(out)
-	if err != nil {
-		return nil, err
-	}
-	patch, err := s.git(append(append([]string{"diff-tree", "-p", "--text", "-U0"}, common...), base, head, "--")...)
-	if err != nil {
-		return nil, fmt.Errorf("cannot compute the diff %s..%s: %w", base, head, err)
-	}
-	counts, err := PatchLineCounts(patch)
-	if err != nil {
-		return nil, fmt.Errorf("cannot count the lines of %s..%s: %w", base, head, err)
-	}
-	return withPatchLines(stats, counts)
+	return ParseNumstat(out)
 }
 
 // validConfigPath requires a clean repo-relative path.

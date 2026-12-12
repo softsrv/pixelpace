@@ -155,11 +155,10 @@ func TestParseNumstat(t *testing.T) {
 		want []FileStat
 	}{
 		{"empty", "", nil},
-		{"plain", "3\t1\ta.go\x002\t0\tb/c.go\x00", []FileStat{{"a.go", 4, false}, {"b/c.go", 2, false}}},
-		{"binary", "-\t-\timg.png\x00", []FileStat{{"img.png", 0, true}}},
-		{"rename once under new path", "5\t2\t\x00old/a.go\x00new/a.go\x001\t1\tb.go\x00", []FileStat{{"new/a.go", 7, false}, {"b.go", 2, false}}},
-		{"pure rename", "0\t0\t\x00a\x00b\x00", []FileStat{{"b", 0, false}}},
-		{"tab in path", "1\t1\ta\tb.go\x00", []FileStat{{"a\tb.go", 2, false}}},
+		{"plain", "3\t1\ta.go\x002\t0\tb/c.go\x00", []FileStat{{"a.go", 4}, {"b/c.go", 2}}},
+		{"rename once under new path", "5\t2\t\x00old/a.go\x00new/a.go\x001\t1\tb.go\x00", []FileStat{{"new/a.go", 7}, {"b.go", 2}}},
+		{"pure rename", "0\t0\t\x00a\x00b\x00", []FileStat{{"b", 0}}},
+		{"tab in path", "1\t1\ta\tb.go\x00", []FileStat{{"a\tb.go", 2}}},
 	}
 	for _, c := range cases {
 		got, err := ParseNumstat([]byte(c.in))
@@ -179,6 +178,8 @@ func TestParseNumstatMalformedIsError(t *testing.T) {
 		"one tab":          "1\ta.go\x00",
 		"non-numeric":      "x\t1\ta.go\x00",
 		"half binary":      "-\t1\ta.go\x00",
+		"withheld binary":  "-\t-\timg.png\x00",
+		"withheld rename":  "-\t-\t\x00a\x00b\x00",
 		"negative":         "-3\t1\ta.go\x00",
 		"truncated rename": "1\t1\t\x00old\x00",
 		"rename no paths":  "1\t1\t\x00",
@@ -187,40 +188,6 @@ func TestParseNumstatMalformedIsError(t *testing.T) {
 		if got, err := ParseNumstat([]byte(in)); err == nil {
 			t.Errorf("%s: accepted, got %v", name, got)
 		}
-	}
-}
-
-func TestPatchLineCounts(t *testing.T) {
-	patch := "diff --git a/a b/a\nindex 1..2 100644\n--- a/a\n+++ b/a\n@@ -1,2 +1 @@\n-x\n--- y\n+z\n" +
-		"diff --git a/b b/b\nnew file mode 100644\n--- /dev/null\n+++ b/b\n@@ -0,0 +1,2 @@\n+diff --git a/c b/c\n+\x00\n\\ No newline at end of file\n" +
-		"diff --git a/r b/n\nsimilarity index 100%\nrename from r\nrename to n\n" +
-		"diff --git a/t b/t\ndeleted file mode 100644\n--- a/t\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n" +
-		"diff --git a/t b/t\nnew file mode 120000\n--- /dev/null\n+++ b/t\n@@ -0,0 +1 @@\n+target\n"
-	got, err := PatchLineCounts([]byte(patch))
-	if err != nil || fmt.Sprint(got) != "[3 2 0 3]" {
-		t.Fatalf("got %v, %v; want [3 2 0 3]", got, err)
-	}
-	for name, in := range map[string]string{
-		"withheld binary":   "diff --git a/a b/a\nBinary files a/a and b/a differ\n",
-		"text before files": "garbage\ndiff --git a/a b/a\n",
-	} {
-		if got, err := PatchLineCounts([]byte(in)); err == nil {
-			t.Errorf("%s: accepted, got %v", name, got)
-		}
-	}
-}
-
-func TestWithPatchLines(t *testing.T) {
-	stats := []FileStat{{"a", 4, false}, {"b", 0, true}}
-	got, err := withPatchLines(stats, []int{4, 501})
-	if err != nil || fmt.Sprint(got) != fmt.Sprint([]FileStat{{"a", 4, false}, {"b", 501, true}}) {
-		t.Fatalf("got %v, %v", got, err)
-	}
-	if _, err := withPatchLines(stats, []int{4}); err == nil {
-		t.Error("accepted a file-count mismatch")
-	}
-	if _, err := withPatchLines(stats, []int{3, 501}); err == nil {
-		t.Error("accepted a text count that disagrees with numstat")
 	}
 }
 
@@ -234,12 +201,11 @@ func TestMeasureAndViolations(t *testing.T) {
 		excluded  int
 		violation []string
 	}{
-		{"at both bounds", []FileStat{{"a", 6, false}, {"b", 4, false}}, 2, 10, 0, nil},
-		{"one file over", []FileStat{{"a", 1, false}, {"b", 1, false}, {"c", 1, false}}, 3, 3, 0, []string{"counted files 3 exceed max_files 2 by 1"}},
-		{"one line over", []FileStat{{"a", 6, false}, {"b", 5, false}}, 2, 11, 0, []string{"counted changed lines 11 exceed max_lines 10 by 1"}},
-		{"both over", []FileStat{{"a", 20, false}, {"b", 1, false}, {"c", 1, false}}, 3, 22, 0, []string{"max_files 2 by 1", "max_lines 10 by 12"}},
-		{"numstat-binary files count their lines", []FileStat{{"a", 6, true}, {"b", 5, true}}, 2, 11, 0, []string{"max_lines 10 by 1"}},
-		{"only excluded passes", []FileStat{{"gen/a", 9999, false}, {"gen/b", 0, true}, {"gen/c", 5, false}}, 0, 0, 3, nil},
+		{"at both bounds", []FileStat{{"a", 6}, {"b", 4}}, 2, 10, 0, nil},
+		{"one file over", []FileStat{{"a", 1}, {"b", 1}, {"c", 1}}, 3, 3, 0, []string{"counted files 3 exceed max_files 2 by 1"}},
+		{"one line over", []FileStat{{"a", 6}, {"b", 5}}, 2, 11, 0, []string{"counted changed lines 11 exceed max_lines 10 by 1"}},
+		{"both over", []FileStat{{"a", 20}, {"b", 1}, {"c", 1}}, 3, 22, 0, []string{"max_files 2 by 1", "max_lines 10 by 12"}},
+		{"only excluded passes", []FileStat{{"gen/a", 9999}, {"gen/b", 0}, {"gen/c", 5}}, 0, 0, 3, nil},
 		{"under", nil, 0, 0, 0, nil},
 	}
 	for _, c := range cases {
@@ -750,6 +716,93 @@ func TestRunLineCountIgnoresPRAndLocalDiffPolicy(t *testing.T) {
 			t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
 		}
 	})
+}
+
+// Numstat -z is the one source of path identity and line counts: path forms
+// a human-readable patch header would confuse, and type changes, measure as
+// numstat lists them, each path once.
+func TestRunPathIdentityAndTypeChangesFromNumstat(t *testing.T) {
+	t.Run("two renames with spaces whose patch headers would coincide", func(t *testing.T) {
+		newRepo(t)
+		commit(t, map[string]string{".github/pr-size.json": lowConfig, "x": "one\n", "x b/y": "two\n"})
+		if err := os.MkdirAll("y b", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, "mv", "x", "y b/z")
+		gitIn(t, "mv", "x b/y", "z")
+		commit(t, nil)
+		code, out, errs := runTool()
+		if code != 0 || !strings.Contains(out, "counted: 2 files (max 3), 0 changed lines") {
+			t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
+		}
+	})
+	symlinkCases := []struct {
+		name, cfg, want string
+	}{
+		{"regular file to symlink, same blob", lowConfig, "counted: 1 files (max 3), 0 changed lines"},
+		{"regular file to symlink, excluded path", `{"max_files": 3, "max_lines": 10, "exclude": ["t"]}`, "  excluded t (0 lines)"},
+	}
+	for _, c := range symlinkCases {
+		t.Run(c.name, func(t *testing.T) {
+			newRepo(t)
+			commit(t, map[string]string{".github/pr-size.json": c.cfg, "t": "target"})
+			if err := os.Remove("t"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("target", "t"); err != nil {
+				t.Fatal(err)
+			}
+			commit(t, nil)
+			code, out, errs := runTool()
+			if code != 0 || !strings.Contains(out, c.want) || !strings.Contains(out, "PR size OK") {
+				t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
+			}
+		})
+	}
+	t.Run("symlink to regular file with new content counts once", func(t *testing.T) {
+		newRepo(t)
+		commit(t, map[string]string{".github/pr-size.json": lowConfig})
+		if err := os.Symlink("target", "t"); err != nil {
+			t.Fatal(err)
+		}
+		commit(t, nil)
+		if err := os.Remove("t"); err != nil {
+			t.Fatal(err)
+		}
+		commit(t, map[string]string{"t": lines(3)})
+		code, out, errs := runTool()
+		if code != 0 || !strings.Contains(out, "counted: 1 files (max 3), 4 changed lines") {
+			t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
+		}
+	})
+}
+
+// A NUL byte makes git call a file binary; the sealed repository's "* diff"
+// must still count its real lines, whatever .gitattributes the pull request
+// commits (at the root or nested) to mark it binary again.
+func TestRunNULFilesCountRealLinesDespiteCommittedAttributes(t *testing.T) {
+	for _, attrs := range []map[string]string{
+		nil,
+		{".gitattributes": "* -diff\n"},
+		{".gitattributes": "* binary\n"},
+		{".gitattributes": "* -diff -text\n", "src/.gitattributes": "*.md binary\n"},
+	} {
+		t.Run(fmt.Sprint(attrs), func(t *testing.T) {
+			newRepo(t)
+			base := map[string]string{".github/pr-size.json": `{"max_files": 3, "max_lines": 1000, "exclude": [".gitattributes", "src/.gitattributes"]}`, "src/a.md": "a\x00\n" + lines(4)}
+			commit(t, base)
+			head := map[string]string{"src/a.md": "a\x00\n" + lines(2) + "y\ny\ny\n", "src/b.dat": "\x00" + lines(5)}
+			for p, v := range attrs {
+				head[p] = v
+			}
+			commit(t, head)
+			code, out, errs := runTool()
+			// a.md: 3 added + 2 deleted; b.dat: 5 added (first line holds the NUL)
+			if code != 0 || !strings.Contains(out, "counted: 2 files (max 3), 10 changed lines") {
+				t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
+			}
+		})
+	}
 }
 
 func writeFile(t *testing.T, p, content string) {

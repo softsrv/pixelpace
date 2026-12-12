@@ -190,6 +190,40 @@ func TestParseNumstatMalformedIsError(t *testing.T) {
 	}
 }
 
+func TestPatchLineCounts(t *testing.T) {
+	patch := "diff --git a/a b/a\nindex 1..2 100644\n--- a/a\n+++ b/a\n@@ -1,2 +1 @@\n-x\n--- y\n+z\n" +
+		"diff --git a/b b/b\nnew file mode 100644\n--- /dev/null\n+++ b/b\n@@ -0,0 +1,2 @@\n+diff --git a/c b/c\n+\x00\n\\ No newline at end of file\n" +
+		"diff --git a/r b/n\nsimilarity index 100%\nrename from r\nrename to n\n" +
+		"diff --git a/t b/t\ndeleted file mode 100644\n--- a/t\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n" +
+		"diff --git a/t b/t\nnew file mode 120000\n--- /dev/null\n+++ b/t\n@@ -0,0 +1 @@\n+target\n"
+	got, err := PatchLineCounts([]byte(patch))
+	if err != nil || fmt.Sprint(got) != "[3 2 0 3]" {
+		t.Fatalf("got %v, %v; want [3 2 0 3]", got, err)
+	}
+	for name, in := range map[string]string{
+		"withheld binary":   "diff --git a/a b/a\nBinary files a/a and b/a differ\n",
+		"text before files": "garbage\ndiff --git a/a b/a\n",
+	} {
+		if got, err := PatchLineCounts([]byte(in)); err == nil {
+			t.Errorf("%s: accepted, got %v", name, got)
+		}
+	}
+}
+
+func TestWithPatchLines(t *testing.T) {
+	stats := []FileStat{{"a", 4, false}, {"b", 0, true}}
+	got, err := withPatchLines(stats, []int{4, 501})
+	if err != nil || fmt.Sprint(got) != fmt.Sprint([]FileStat{{"a", 4, false}, {"b", 501, true}}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if _, err := withPatchLines(stats, []int{4}); err == nil {
+		t.Error("accepted a file-count mismatch")
+	}
+	if _, err := withPatchLines(stats, []int{3, 501}); err == nil {
+		t.Error("accepted a text count that disagrees with numstat")
+	}
+}
+
 func TestMeasureAndViolations(t *testing.T) {
 	cfg := Config{MaxFiles: 2, MaxLines: 10, Exclude: []string{"gen/"}}
 	cases := []struct {
@@ -204,7 +238,7 @@ func TestMeasureAndViolations(t *testing.T) {
 		{"one file over", []FileStat{{"a", 1, false}, {"b", 1, false}, {"c", 1, false}}, 3, 3, 0, []string{"counted files 3 exceed max_files 2 by 1"}},
 		{"one line over", []FileStat{{"a", 6, false}, {"b", 5, false}}, 2, 11, 0, []string{"counted changed lines 11 exceed max_lines 10 by 1"}},
 		{"both over", []FileStat{{"a", 20, false}, {"b", 1, false}, {"c", 1, false}}, 3, 22, 0, []string{"max_files 2 by 1", "max_lines 10 by 12"}},
-		{"binary is a file with zero lines", []FileStat{{"a", 0, true}, {"b", 0, true}, {"c", 0, true}}, 3, 0, 0, []string{"max_files 2 by 1"}},
+		{"numstat-binary files count their lines", []FileStat{{"a", 6, true}, {"b", 5, true}}, 2, 11, 0, []string{"max_lines 10 by 1"}},
 		{"only excluded passes", []FileStat{{"gen/a", 9999, false}, {"gen/b", 0, true}, {"gen/c", 5, false}}, 0, 0, 3, nil},
 		{"under", nil, 0, 0, 0, nil},
 	}
@@ -354,11 +388,12 @@ func TestRunCountsAllPathsRenameBinaryExcluded(t *testing.T) {
 		"go.sum.go": "package x\n",
 	})
 	code, out, errs := runTool()
-	// counted: new/a.txt (rename, 0 lines), bin1, bin2, go.sum.go = 4 files > 3
+	// counted: new/a.txt (rename, 0 lines), bin1 and bin2 (git calls them
+	// binary, but each counts its one real line), go.sum.go = 4 files > 3
 	if code != 1 || !strings.Contains(errs, "counted files 4 exceed max_files 3 by 1") {
 		t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
 	}
-	for _, w := range []string{"counted: 4 files (max 3), 1 changed lines", "excluded: 2 files, 5700 changed lines", "excluded gen/big (5000 lines)", "excluded go.sum (700 lines)"} {
+	for _, w := range []string{"counted: 4 files (max 3), 3 changed lines", "excluded: 2 files, 5700 changed lines", "excluded gen/big (5000 lines)", "excluded go.sum (700 lines)"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("stdout lacks %q: %s", w, out)
 		}
@@ -603,6 +638,46 @@ func TestRunPROwnEditsCannotLoosenTheGuard(t *testing.T) {
 			t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
 		}
 	})
+	// git calls a file binary when it holds a NUL byte; that content must not
+	// zero its lines. Each case stays within max_files and is over max_lines.
+	nulCases := []struct {
+		name string
+		base map[string]string
+		head map[string]string
+		want string
+	}{
+		{"added files each with one NUL byte",
+			nil,
+			map[string]string{"src/a.md": lines(300) + "\x00", "src/b.sql": "\x00" + lines(300), "src/c.go": lines(150) + "\x00" + lines(150)},
+			"counted changed lines 901 exceed max_lines 10 by 891"},
+		{"text file rewritten with a NUL byte hides no deleted lines",
+			map[string]string{"src/a.md": lines(200)},
+			map[string]string{"src/a.md": "\x00\n"},
+			"counted changed lines 201 exceed max_lines 10 by 191"},
+		{"deleted file holding a NUL byte",
+			map[string]string{"src/a.dat": lines(50) + "\x00\n"},
+			map[string]string{"src/a.dat": "\x00delete"},
+			"counted changed lines 51 exceed max_lines 10 by 41"},
+		{"renamed and edited file holding a NUL byte",
+			map[string]string{"old/a.md": "\x00\n" + lines(100)},
+			map[string]string{"old/a.md": "\x00delete", "new/a.md": "\x00\n" + lines(100) + strings.Repeat("y\n", 20)},
+			"counted changed lines 20 exceed max_lines 10 by 10"},
+	}
+	for _, c := range nulCases {
+		t.Run("NUL byte: "+c.name, func(t *testing.T) {
+			newRepo(t)
+			base := map[string]string{".github/pr-size.json": lowConfig}
+			for p, v := range c.base {
+				base[p] = v
+			}
+			commit(t, base)
+			commit(t, c.head)
+			code, out, errs := runTool()
+			if code != 1 || !strings.Contains(errs, c.want) || strings.Contains(errs, "max_files") {
+				t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
+			}
+		})
+	}
 }
 
 // The line count must not follow measurement policy the pull request's tree or
@@ -670,7 +745,8 @@ func TestRunLineCountIgnoresPRAndLocalDiffPolicy(t *testing.T) {
 		gitIn(t, "config", "diff.renames", "false")
 		gitIn(t, "config", "core.bigFileThreshold", "1")
 		code, out, errs := runTool()
-		if code != 0 || !strings.Contains(out, "counted: 2 files (max 3), 0 changed lines") {
+		// the rename counts once with 0 lines; bin.dat counts its 1 real line
+		if code != 0 || !strings.Contains(out, "counted: 2 files (max 3), 1 changed lines") {
 			t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
 		}
 	})

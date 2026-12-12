@@ -7,7 +7,9 @@
 // The bound and the exclusion list are read from the BASE commit, so a pull
 // request cannot loosen its own limit; only when the base holds no config at
 // all (the pull request that introduces it) is the head's copy used. A path is
-// excluded only by a config entry: file content is never read. The tool itself
+// excluded only by a config entry: file content is never read to decide it,
+// and every counted file counts its real added and deleted lines (a --text
+// patch), even when git would call it binary. The tool itself
 // reads no environment variable except PATH (passed on to git) and takes only
 // the flags -base, -head and -config.
 //
@@ -53,7 +55,9 @@ type Config struct {
 	Exclude  []string `json:"exclude"`
 }
 
-// FileStat is one changed path of a diff. Binary files have Lines 0.
+// FileStat is one changed path of a diff. Binary records that git's numstat
+// called binary ("-\t-"); diff then sets Lines from the --text patch, so it
+// never lowers the count.
 type FileStat struct {
 	Path   string
 	Lines  int
@@ -112,7 +116,8 @@ func excluded(cfg Config, p string) bool {
 
 // ParseNumstat parses the output of `git diff --numstat -z`. A rename record
 // ("a\td\t\0old\0new\0") yields one stat under the new path; a binary record
-// ("-\t-\tpath\0") yields a stat with zero lines. A malformed record is an
+// ("-\t-\tpath\0") yields a stat marked Binary whose Lines the caller must
+// fill from a --text patch (see withPatchLines). A malformed record is an
 // error, never skipped.
 func ParseNumstat(out []byte) ([]FileStat, error) {
 	var stats []FileStat
@@ -221,7 +226,8 @@ func resolve(label, rev string) (string, error) {
 // .gitattributes, no info/attributes, no repo-local, global or system config
 // and no replace refs, so neither the pull request's tree nor the checkout's
 // config can shape the diff or config content they read:
-// binary detection is git's built-in content check, renames are found with
+// binary detection cannot zero a file's lines (they come from a --text
+// patch), renames are found with
 // the tool's own -M, and no diff driver or textconv can run.
 type sealedRepo struct {
 	dir string
@@ -270,13 +276,82 @@ func (s *sealedRepo) git(args ...string) ([]byte, error) { return runGit(s.env, 
 
 func (s *sealedRepo) close() { _ = os.RemoveAll(s.dir) }
 
+// PatchLineCounts counts, for each file section of a `git diff -p -U0`
+// patch, the added plus deleted lines inside its hunks, in patch order. A
+// section is opened by a "diff --git " line (a content line always starts
+// with +, - or \, so it can never open one); a header repeating the one just
+// before it (a type change, which git patches as delete plus add but numstat
+// lists once) continues the same file. A "Binary files" line means git
+// withheld the lines and is an error, never zero.
+func PatchLineCounts(out []byte) ([]int, error) {
+	var counts []int
+	inHunk := false
+	prevHeader := ""
+	for _, ln := range strings.Split(string(out), "\n") {
+		switch {
+		case strings.HasPrefix(ln, "diff --git "):
+			if ln != prevHeader {
+				counts = append(counts, 0)
+			}
+			prevHeader = ln
+			inHunk = false
+		case len(counts) == 0:
+			if ln != "" {
+				return nil, fmt.Errorf("malformed patch: %q before the first file", ln)
+			}
+		case strings.HasPrefix(ln, "@@"):
+			inHunk = true
+		case inHunk && (strings.HasPrefix(ln, "+") || strings.HasPrefix(ln, "-")):
+			counts[len(counts)-1]++
+		case !inHunk && strings.HasPrefix(ln, "Binary files "):
+			return nil, fmt.Errorf("git withheld the lines of a file: %q", ln)
+		}
+	}
+	return counts, nil
+}
+
+// withPatchLines sets every stat's Lines from the patch's count for it, so
+// git's content-based binary call ("-\t-") never lowers a file to 0 lines.
+// The two lists come from the same diff in the same order; a count that
+// differs from a text record's numstat, or a different number of files, is
+// an error.
+func withPatchLines(stats []FileStat, counts []int) ([]FileStat, error) {
+	if len(stats) != len(counts) {
+		return nil, fmt.Errorf("numstat lists %d files but the patch %d", len(stats), len(counts))
+	}
+	out := make([]FileStat, len(stats))
+	for i, s := range stats {
+		if !s.Binary && s.Lines != counts[i] {
+			return nil, fmt.Errorf("%s: numstat counts %d lines but the patch %d", s.Path, s.Lines, counts[i])
+		}
+		s.Lines = counts[i]
+		out[i] = s
+	}
+	return out, nil
+}
+
 // diff returns the changed paths between two commits; renames count once.
+// Paths come from numstat; every file's lines come from a --text patch, so a
+// file git calls binary by its content still counts its real lines.
 func (s *sealedRepo) diff(base, head string) ([]FileStat, error) {
-	out, err := s.git("diff-tree", "-r", "--numstat", "-z", "-M", "--no-textconv", "--no-ext-diff", "--no-color", base, head, "--")
+	common := []string{"-r", "-M", "--no-textconv", "--no-ext-diff", "--no-color"}
+	out, err := s.git(append(append([]string{"diff-tree", "--numstat", "-z"}, common...), base, head, "--")...)
 	if err != nil {
 		return nil, fmt.Errorf("cannot compute the diff %s..%s: %w", base, head, err)
 	}
-	return ParseNumstat(out)
+	stats, err := ParseNumstat(out)
+	if err != nil {
+		return nil, err
+	}
+	patch, err := s.git(append(append([]string{"diff-tree", "-p", "--text", "-U0"}, common...), base, head, "--")...)
+	if err != nil {
+		return nil, fmt.Errorf("cannot compute the diff %s..%s: %w", base, head, err)
+	}
+	counts, err := PatchLineCounts(patch)
+	if err != nil {
+		return nil, fmt.Errorf("cannot count the lines of %s..%s: %w", base, head, err)
+	}
+	return withPatchLines(stats, counts)
 }
 
 // validConfigPath requires a clean repo-relative path.
@@ -387,11 +462,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	pf(stdout, "excluded: %d files, %d changed lines\n", len(r.Excluded), exLines)
 	for _, s := range r.Excluded {
-		if s.Binary {
-			pf(stdout, "  excluded %s (binary, 0 lines)\n", s.Path)
-		} else {
-			pf(stdout, "  excluded %s (%d lines)\n", s.Path, s.Lines)
-		}
+		pf(stdout, "  excluded %s (%d lines)\n", s.Path, s.Lines)
 	}
 	if v := Violations(r, cfg); len(v) > 0 {
 		for _, m := range v {

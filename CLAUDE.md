@@ -35,7 +35,7 @@ make docker-build     # Build dev image
 make prod             # Build production image (multi-stage, distroless, non-root)
 ```
 
-Merges into `main` require a pull request with `ci` green. Run `make fmt lint test test-integration` before opening a PR; see [docs/merge-gate.md](docs/merge-gate.md) for details on the merge gate.
+Merges into `main` require a pull request with `ci` green. Run `make fmt lint test test-integration` before opening a PR; see [docs/merge-gate.md](docs/merge-gate.md) for details on the merge gate. CI also fails a pull request that changes more counted files or lines than the bound in `.github/pr-size.json`; check your branch locally with `go run ./cmd/prsize -base $(git merge-base origin/main HEAD) -head HEAD`.
 
 Run the JavaScript suite directly with Node from the repository root (no npm script needed):
 
@@ -71,6 +71,7 @@ Middleware (internal/http/middleware/)  ← auth, rate limiting, security header
 | Package | Purpose |
 |---|---|
 | `cmd/app` | Bootstrap: configuration, dependency wiring, background workers, HTTP startup and shutdown |
+| `cmd/prsize` | CI pull-request size guard: counts changed files and lines against the bound in `.github/pr-size.json` and exits 1 past it |
 | `internal/app` | `AuthService`, `UserService`, `RoomService`, `RaceService`, `QuickMatchService`, `FriendService`, `LeaderboardService`, `Concept2Service`, and `RunTokenCleanup` |
 | `internal/auth` | JWT issue/validate, token hashing (SHA-256), refresh/reset/verification token generation |
 | `internal/concept2` | Concept2 Logbook OAuth and API client; AES-GCM token sealing |

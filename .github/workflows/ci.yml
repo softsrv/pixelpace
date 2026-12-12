@@ -46,12 +46,22 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          # Depth 2 keeps the merge ref's first parent (the base tip) so the
+          # PR size step can diff HEAD^1 against HEAD.
+          fetch-depth: 2
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
+
+      # Fails the job when the pull request changes more than the bound in
+      # .github/pr-size.json (read from the base commit). See docs/merge-gate.md.
+      - name: PR size
+        if: github.event_name == 'pull_request'
+        run: go run ./cmd/prsize -base HEAD^1 -head HEAD
 
       - name: gofmt
         run: |

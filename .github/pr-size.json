@@ -1,0 +1,15 @@
+{
+  "max_files": 50,
+  "max_lines": 1500,
+  "exclude": [
+    "go.sum",
+    "internal/db/db.go",
+    "internal/db/models.go",
+    "internal/db/querier.go",
+    "internal/db/*.sql.go",
+    "web/static/js/vendor/",
+    "web/static/js/htmx.min.js",
+    "web/static/css/daisyui.mjs",
+    "web/static/css/daisyui-theme.mjs"
+  ]
+}

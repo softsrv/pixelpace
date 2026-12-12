@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,66 @@ func TestCommittedConfig(t *testing.T) {
 	cfg := repoConfig(t)
 	if cfg.MaxFiles != 50 || cfg.MaxLines != 1500 {
 		t.Fatalf("bound = %d files / %d lines, want 50 / 1500", cfg.MaxFiles, cfg.MaxLines)
+	}
+}
+
+// .github/pr-size.json is the one owner of the bound: the guides and the
+// workflow comments that describe the guard must refer to it, never restate a
+// number that can drift from it.
+func TestDocsDoNotRestateTheBound(t *testing.T) {
+	stated := regexp.MustCompile(`\b\d+\s+(counted\s+)?(changed\s+)?(files|lines)\b|max_(files|lines)\W{0,4}\d`)
+	section := func(doc, start string) string {
+		i := strings.Index(doc, start)
+		if i < 0 {
+			t.Fatalf("section %q not found", start)
+		}
+		rest := doc[i+len(start):]
+		if j := strings.Index(rest, "\n## "); j >= 0 {
+			rest = rest[:j]
+		}
+		return rest
+	}
+	read := func(p string) string {
+		b, err := os.ReadFile(filepath.Join("..", "..", p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	sizeLines := func(doc string) string {
+		var keep []string
+		for _, l := range strings.Split(doc, "\n") {
+			if strings.Contains(l, "prsize") || strings.Contains(l, "pr-size") || strings.Contains(strings.ToLower(l), "pr size") {
+				keep = append(keep, l)
+			}
+		}
+		return strings.Join(keep, "\n")
+	}
+	ci := read(".github/workflows/ci.yml")
+	var ciComments []string
+	for _, l := range strings.Split(ci, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "#") {
+			ciComments = append(ciComments, l)
+		}
+	}
+	copies := map[string]string{
+		"CLAUDE.md":                  sizeLines(read("CLAUDE.md")),
+		"docs/merge-gate.md":         section(read("docs/merge-gate.md"), "## Pull request size guard") + "\n" + sizeLines(read("docs/merge-gate.md")),
+		".github/workflows/ci.yml #": strings.Join(ciComments, "\n"),
+	}
+	for name, text := range copies {
+		if text == "" && name != ".github/workflows/ci.yml #" {
+			t.Errorf("%s: no text about the size guard found", name)
+		}
+		if m := stated.FindAllString(text, -1); len(m) > 0 {
+			t.Errorf("%s restates the bound (%q); refer to .github/pr-size.json instead", name, m)
+		}
+	}
+	// the matcher itself catches the shapes a restated bound takes
+	for _, s := range []string{"50 counted files", "1500 counted lines", "1500 changed lines", "max_files 50", "max_lines: 1500", "50 files"} {
+		if !stated.MatchString(s) {
+			t.Errorf("matcher misses %q", s)
+		}
 	}
 }
 
@@ -542,6 +603,87 @@ func TestRunPROwnEditsCannotLoosenTheGuard(t *testing.T) {
 			t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
 		}
 	})
+}
+
+// The line count must not follow measurement policy the pull request's tree or
+// the checkout's git config supplies: each case marks ordinary text edits
+// binary (or routes them through a diff driver) and is over max_lines while
+// under max_files; the tool must still count the lines and exit 1.
+func TestRunLineCountIgnoresPRAndLocalDiffPolicy(t *testing.T) {
+	text := lines(20) // two such files: 40 lines > 10, 2-3 files <= 3
+	cases := []struct {
+		name  string
+		files map[string]string
+		setup func(t *testing.T)
+	}{
+		{"gitattributes binary", map[string]string{".gitattributes": "* binary\n"}, nil},
+		{"gitattributes -diff", map[string]string{".gitattributes": "*.txt -diff\n"}, nil},
+		{"gitattributes diff driver", map[string]string{".gitattributes": "*.txt diff=hide\n"}, func(t *testing.T) {
+			gitIn(t, "config", "diff.hide.binary", "true")
+			gitIn(t, "config", "diff.hide.textconv", "true")
+		}},
+		{"nested gitattributes", map[string]string{"src/.gitattributes": "* -text -diff\n"}, nil},
+		{"info/attributes", nil, func(t *testing.T) {
+			writeFile(t, filepath.Join(".git", "info", "attributes"), "* binary\n")
+		}},
+		{"local core.attributesFile", nil, func(t *testing.T) {
+			attrs := filepath.Join(t.TempDir(), "attrs")
+			writeFile(t, attrs, "* binary\n")
+			gitIn(t, "config", "core.attributesFile", attrs)
+		}},
+		{"local core.bigFileThreshold", nil, func(t *testing.T) {
+			gitIn(t, "config", "core.bigFileThreshold", "1")
+		}},
+		{"local diff.external", nil, func(t *testing.T) {
+			gitIn(t, "config", "diff.external", "true")
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			newRepo(t)
+			commit(t, map[string]string{".github/pr-size.json": lowConfig, "src/a.txt": "a\n"})
+			head := map[string]string{"src/a.txt": "a\n" + text, "src/b.txt": text}
+			for p, v := range c.files {
+				head[p] = v
+			}
+			commit(t, head)
+			if c.setup != nil {
+				c.setup(t)
+			}
+			code, out, errs := runTool()
+			if code != 1 || !strings.Contains(errs, "exceed max_lines 10") || strings.Contains(errs, "max_files") {
+				t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
+			}
+			if !strings.Contains(out, " 40 changed lines") && !strings.Contains(out, " 41 changed lines") {
+				t.Errorf("lines not counted as text: %s", out)
+			}
+		})
+	}
+	t.Run("genuine binary and rename still hold under hostile config", func(t *testing.T) {
+		newRepo(t)
+		commit(t, map[string]string{".github/pr-size.json": lowConfig, "old/r.txt": lines(30)})
+		if err := os.MkdirAll("new", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, "mv", "old/r.txt", "new/r.txt")
+		commit(t, map[string]string{"bin.dat": "a\x00b\x00"})
+		gitIn(t, "config", "diff.renames", "false")
+		gitIn(t, "config", "core.bigFileThreshold", "1")
+		code, out, errs := runTool()
+		if code != 0 || !strings.Contains(out, "counted: 2 files (max 3), 0 changed lines") {
+			t.Fatalf("exit %d\nout: %s\nerr: %s", code, out, errs)
+		}
+	})
+}
+
+func writeFile(t *testing.T, p, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRunBootstrapUsesHeadConfigWithNotice(t *testing.T) {

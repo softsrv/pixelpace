@@ -35,7 +35,7 @@ make docker-build     # Build dev image
 make prod             # Build production image (multi-stage, distroless, non-root)
 ```
 
-Merges into `main` require a pull request with `ci` green. Run `make fmt lint test test-integration` before opening a PR; see [docs/merge-gate.md](docs/merge-gate.md) for details on the merge gate. CI also fails a pull request that changes more than 50 counted files or 1500 counted lines; check your branch locally with `go run ./cmd/prsize -base $(git merge-base origin/main HEAD) -head HEAD`.
+Merges into `main` require a pull request with `ci` green. Run `make fmt lint test test-integration` before opening a PR; see [docs/merge-gate.md](docs/merge-gate.md) for details on the merge gate. CI also fails a pull request that changes more counted files or lines than the bound in `.github/pr-size.json`; check your branch locally with `go run ./cmd/prsize -base $(git merge-base origin/main HEAD) -head HEAD`.
 
 Run the JavaScript suite directly with Node from the repository root (no npm script needed):
 

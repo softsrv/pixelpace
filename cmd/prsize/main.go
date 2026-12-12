@@ -7,8 +7,13 @@
 // The bound and the exclusion list are read from the BASE commit, so a pull
 // request cannot loosen its own limit; only when the base holds no config at
 // all (the pull request that introduces it) is the head's copy used. A path is
-// excluded only by a config entry: file content is never read. The tool reads
-// no environment variable and takes only the flags -base, -head and -config.
+// excluded only by a config entry: file content is never read. No environment
+// variable decides the result (git gets only PATH and fixed settings), and the
+// tool takes only the flags -base, -head and -config.
+//
+// The diff and the config are read through a sealed repository (see
+// sealedRepo), so no .gitattributes, diff driver, textconv or git config that
+// the pull request or the checkout supplies changes how lines are counted.
 package main
 
 import (
@@ -22,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -165,11 +171,20 @@ func Violations(r Result, cfg Config) []string {
 	return v
 }
 
-// git runs one git command under gitTimeout and returns its stdout.
+// git runs one git command in the working directory's repository under
+// gitTimeout and returns its stdout. It is used only to find the repository's
+// object store and to resolve -base and -head; every read of tree, blob or
+// diff content goes through a sealedRepo instead.
 func git(args ...string) ([]byte, error) {
+	return runGit(append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1"), args...)
+}
+
+// runGit runs git under gitTimeout with exactly the given environment.
+func runGit(env []string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
@@ -194,9 +209,63 @@ func resolve(label, rev string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// sealedRepo reads the objects of the working directory's repository through
+// a fresh, empty bare repository that borrows them as an alternate object
+// store. Git there sees no work tree, no .gitattributes, no info/attributes,
+// no repo-local, global or system config and no replace refs, so neither the
+// pull request's tree nor the checkout's config can shape what is measured:
+// binary detection is git's built-in content check, renames are found with
+// the tool's own -M, and no diff driver or textconv can run.
+type sealedRepo struct {
+	dir string
+	env []string
+}
+
+// newSealedRepo creates the sealed repository; close removes it.
+func newSealedRepo() (*sealedRepo, error) {
+	out, err := git("rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return nil, fmt.Errorf("cannot locate the repository's object store: %w", err)
+	}
+	objects := strings.TrimSpace(string(out))
+	dir, err := os.MkdirTemp("", "prsize-")
+	if err != nil {
+		return nil, fmt.Errorf("cannot create a scratch repository: %w", err)
+	}
+	s := &sealedRepo{dir: dir}
+	s.env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + dir,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_ATTR_NOSYSTEM=1",
+	}
+	gitDir := filepath.Join(dir, "repo.git")
+	if _, err := runGit(s.env, "init", "-q", "--bare", "--template=", gitDir); err != nil {
+		s.close()
+		return nil, fmt.Errorf("cannot create a scratch repository: %w", err)
+	}
+	info := filepath.Join(gitDir, "objects", "info")
+	if err := os.MkdirAll(info, 0o755); err != nil {
+		s.close()
+		return nil, fmt.Errorf("cannot link the object store: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(info, "alternates"), []byte(objects+"\n"), 0o644); err != nil {
+		s.close()
+		return nil, fmt.Errorf("cannot link the object store: %w", err)
+	}
+	s.env = append(s.env, "GIT_DIR="+gitDir)
+	return s, nil
+}
+
+func (s *sealedRepo) git(args ...string) ([]byte, error) { return runGit(s.env, args...) }
+
+func (s *sealedRepo) close() { _ = os.RemoveAll(s.dir) }
+
 // diff returns the changed paths between two commits; renames count once.
-func diff(base, head string) ([]FileStat, error) {
-	out, err := git("diff", "--numstat", "-z", "-M", "--no-ext-diff", "--no-color", base, head, "--")
+func (s *sealedRepo) diff(base, head string) ([]FileStat, error) {
+	out, err := s.git("diff-tree", "-r", "--numstat", "-z", "-M", "--no-textconv", "--no-ext-diff", "--no-color", base, head, "--")
 	if err != nil {
 		return nil, fmt.Errorf("cannot compute the diff %s..%s: %w", base, head, err)
 	}
@@ -209,8 +278,8 @@ func validConfigPath(p string) bool {
 }
 
 // blobAt reports whether commit holds a regular file at p, and reads it.
-func blobAt(commit, p string) (data []byte, found bool, err error) {
-	out, err := git("ls-tree", "--full-tree", "-z", commit, "--", p)
+func (s *sealedRepo) blobAt(commit, p string) (data []byte, found bool, err error) {
+	out, err := s.git("ls-tree", "--full-tree", "-z", commit, "--", p)
 	if err != nil {
 		return nil, false, err
 	}
@@ -220,7 +289,7 @@ func blobAt(commit, p string) (data []byte, found bool, err error) {
 	if !bytes.HasPrefix(out, []byte("100644 blob ")) && !bytes.HasPrefix(out, []byte("100755 blob ")) {
 		return nil, true, fmt.Errorf("%s in %s is not a regular file", p, commit)
 	}
-	data, err = git("show", commit+":"+p)
+	data, err = s.git("cat-file", "blob", commit+":"+p)
 	if err != nil {
 		return nil, true, err
 	}
@@ -230,11 +299,11 @@ func blobAt(commit, p string) (data []byte, found bool, err error) {
 // loadConfig reads the config from the base commit. Only when the base holds
 // none (the bootstrap case) is the head commit's copy used, with a notice.
 // A config that exists but cannot be read or is invalid is an error.
-func loadConfig(base, head, p string, stdout io.Writer) (Config, error) {
+func loadConfig(repo *sealedRepo, base, head, p string, stdout io.Writer) (Config, error) {
 	if !validConfigPath(p) {
 		return Config{}, fmt.Errorf("config path %q must be a clean path inside the repository", p)
 	}
-	data, found, err := blobAt(base, p)
+	data, found, err := repo.blobAt(base, p)
 	if err != nil {
 		return Config{}, fmt.Errorf("cannot read config %s in base commit: %w", p, err)
 	}
@@ -246,7 +315,7 @@ func loadConfig(base, head, p string, stdout io.Writer) (Config, error) {
 		pf(stdout, "config: %s from base commit\n", p)
 		return cfg, nil
 	}
-	data, found, err = blobAt(head, p)
+	data, found, err = repo.blobAt(head, p)
 	if err != nil {
 		return Config{}, fmt.Errorf("cannot read config %s in head commit: %w", p, err)
 	}
@@ -288,11 +357,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	cfg, err := loadConfig(base, head, *cfgPath, stdout)
+	repo, err := newSealedRepo()
 	if err != nil {
 		return fail(err)
 	}
-	stats, err := diff(base, head)
+	defer repo.close()
+	cfg, err := loadConfig(repo, base, head, *cfgPath, stdout)
+	if err != nil {
+		return fail(err)
+	}
+	stats, err := repo.diff(base, head)
 	if err != nil {
 		return fail(err)
 	}

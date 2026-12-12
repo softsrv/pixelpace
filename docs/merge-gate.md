@@ -7,7 +7,7 @@ This document describes the merge gate protecting the `main` branch, how reposit
 The merge gate is defined by the GitHub ruleset in `.github/rulesets/main.json` named `"main merge gate"` targeting `~DEFAULT_BRANCH` with enforcement set to active:
 
 - **Pull request required**: Direct pushes to `main` are blocked; all changes must arrive via a pull request. Approval count is set to 0 (`required_approving_review_count: 0`), so self-merges without external reviews are permitted once CI passes.
-- **Required status check (`ci`)**: The `ci` status check must pass before a pull request can merge. A failed, queued, in-progress, or never-reported `ci` check blocks merging.
+- **Required status check (`ci`)**: The `ci` status check must pass before a pull request can merge. A failed, queued, in-progress, or never-reported `ci` check blocks merging. The `ci` job also enforces a pull request size bound; see [Pull request size guard](#pull-request-size-guard).
 - **Branch does not need to be up to date**: The strict status check policy is off (`strict_required_status_checks_policy: false`), so branches do not need to be rebased or updated against `main` if `main` has advanced since the branch was cut, as long as `ci` passed on the branch.
 - **Block force pushes and deletion**: Non-fast-forward updates (`non_fast_forward`) and branch deletion (`deletion`) of `main` are blocked.
 - **Bypass permissions**: Repository administrators (`RepositoryRole` id 5) can bypass the ruleset (`bypass_mode: "always"`). All other contributors and roles are strictly bound.
@@ -54,6 +54,21 @@ Once applied, verify that the merge gate is active:
    - An administrator should see a bypass option when viewing a blocked PR.
 
 *Note: If the platform or automation token lacks permission to read repository rulesets via `gh api`, record the administrator's manual confirmation.*
+
+## Pull request size guard
+
+The `ci` job has a `PR size` step that runs `go run ./cmd/prsize -base HEAD^1 -head HEAD` on every `pull_request` run, before gofmt. It is skipped on pushes to `main`. A non-zero exit fails `ci`, so an oversized pull request is blocked by the required check with no ruleset change.
+
+- **Bound**: at most 50 counted files and at most 1500 counted lines (added plus deleted), set in `.github/pr-size.json`. Past either bound the step exits 1 and says which bound and by how much.
+- **What is measured**: `git diff --numstat` between the first parent of the merge ref (`HEAD^1`, the base tip) and `HEAD`. The checkout uses `fetch-depth: 2` so that parent exists. If the base commit is missing, the step fails instead of reporting 0.
+- **Exclusions**: only paths listed in `.github/pr-size.json` are left out: `go.sum`, the sqlc-generated files under `internal/db/`, and vendored web assets. The decision uses the path alone, never a file's content, so a "generated" marker line does not hide a file. The CI log prints each excluded path with its line count.
+- **Config comes from the base commit**: the bound and exclusion list are read from the target branch, not from the pull request, so a pull request cannot loosen its own limit in its own diff. A config edit takes effect for pull requests opened against a base that already contains it. The pull request that first added the config has no base copy and uses its own, with a notice in the log.
+- **No override**: there is no label, flag or environment variable that waves a pull request through. The way to fix a red size check is to split the pull request.
+- **What this check cannot stop**: GitHub runs pull request workflows from the pull request's own files. A pull request that edits the `PR size` step in `.github/workflows/ci.yml` or the tool in `cmd/prsize` is measured by the edited version, so the check cannot stop it. Such an edit is visible in the diff. Closing this would need a required review or code owners, which is a person's step and outside this check. Repository administrators can bypass the ruleset (see above), as before.
+- **History**: older merged pull requests over the bound (#88, #82, #60, #57, #55) stay in history and are not exceptions. The guard applies to pull requests opened after it merges.
+- **Assumption**: the merge ref's first parent is the base tip. The first `ci` run on a pull request that carries this step confirms it.
+
+Run it locally with `go run ./cmd/prsize -base $(git merge-base origin/main HEAD) -head HEAD`.
 
 ## Warning: CI workflow job ID
 

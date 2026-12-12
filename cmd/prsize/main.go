@@ -7,13 +7,17 @@
 // The bound and the exclusion list are read from the BASE commit, so a pull
 // request cannot loosen its own limit; only when the base holds no config at
 // all (the pull request that introduces it) is the head's copy used. A path is
-// excluded only by a config entry: file content is never read. No environment
-// variable decides the result (git gets only PATH and fixed settings), and the
-// tool takes only the flags -base, -head and -config.
+// excluded only by a config entry: file content is never read. The tool itself
+// reads no environment variable except PATH (passed on to git) and takes only
+// the flags -base, -head and -config.
 //
 // The diff and the config are read through a sealed repository (see
-// sealedRepo), so no .gitattributes, diff driver, textconv or git config that
-// the pull request or the checkout supplies changes how lines are counted.
+// sealedRepo), a scratch repository whose git commands get a reduced
+// environment (PATH plus fixed settings), so no .gitattributes, diff driver,
+// textconv or git config that the pull request or the checkout supplies
+// changes how lines are counted. Only that scratch repository is isolated: the
+// helper that locates the object store and resolves -base and -head (git)
+// inherits the caller's environment and runs in the checkout.
 package main
 
 import (
@@ -173,8 +177,9 @@ func Violations(r Result, cfg Config) []string {
 
 // git runs one git command in the working directory's repository under
 // gitTimeout and returns its stdout. It is used only to find the repository's
-// object store and to resolve -base and -head; every read of tree, blob or
-// diff content goes through a sealedRepo instead.
+// object store and to resolve -base and -head. It runs in the checkout and
+// inherits the caller's environment (plus GIT_NO_REPLACE_OBJECTS=1); every
+// read of tree, blob or diff content goes through a sealedRepo instead.
 func git(args ...string) ([]byte, error) {
 	return runGit(append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1"), args...)
 }
@@ -211,9 +216,11 @@ func resolve(label, rev string) (string, error) {
 
 // sealedRepo reads the objects of the working directory's repository through
 // a fresh, empty bare repository that borrows them as an alternate object
-// store. Git there sees no work tree, no .gitattributes, no info/attributes,
-// no repo-local, global or system config and no replace refs, so neither the
-// pull request's tree nor the checkout's config can shape what is measured:
+// store. Git commands run there, under a reduced environment (PATH, a HOME in
+// the scratch directory and fixed settings), see no work tree, no
+// .gitattributes, no info/attributes, no repo-local, global or system config
+// and no replace refs, so neither the pull request's tree nor the checkout's
+// config can shape the diff or config content they read:
 // binary detection is git's built-in content check, renames are found with
 // the tool's own -M, and no diff driver or textconv can run.
 type sealedRepo struct {

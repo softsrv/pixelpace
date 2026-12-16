@@ -17,3 +17,6 @@ coverage.out
 
 # Compiled CSS output
 web/static/css/dist/*.css
+
+# Database backups taken by the deploy stack
+deploy/backups/

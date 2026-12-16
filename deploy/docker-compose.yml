@@ -1,14 +1,25 @@
-# Deployment: runs the published app image with a private Valkey for live race
-# fan-out. (The repo-root compose.yaml is the local development stack.)
-# Postgres is external: DATABASE_URL and the other settings come from the
-# repo-root .env (see .env.example), or the file PIXELPACE_CONFIG names. To use
-# the Valkey below, set VALKEY_ADDR=valkey:6379; services reach each other by
-# name on the project's network. Relative paths resolve against this
-# directory. Migrations never run on startup; apply them first with
+# Deployment: the whole stack on one machine. Caddy serves HTTPS and proxies
+# to the app; Postgres holds the data; Valkey carries live race fan-out; the
+# backup service dumps the database nightly and copies it off-site. (The
+# repo-root compose.yaml is the local development stack.)
 #
-#   docker compose -f deploy/docker-compose.yml run --rm migrate
+# Settings come from two files:
+#   - deploy/.env (see deploy/.env.example): the stack's own settings, which
+#     compose reads for the ${...} values below: domain, database password,
+#     backup storage, syslog address. Which .env compose reads by default
+#     varies between Compose versions, so select it explicitly: pass
+#     `--env-file deploy/.env` to every compose command on this file.
+#   - the repo-root .env (see .env.example), or the file PIXELPACE_CONFIG
+#     names: the app's settings. The environment block below overrides the
+#     values that are facts of this stack (database, Valkey, base URL, proxy).
 #
-# then start everything with `docker compose -f deploy/docker-compose.yml up -d`.
+# Relative paths resolve against this directory. Migrations never run on
+# startup; apply them first with
+#
+#   docker compose --env-file deploy/.env -f deploy/docker-compose.yml run --rm migrate
+#
+# then start everything with
+# `docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d`.
 #
 # Logs: every service sends its output to the one syslog endpoint named by
 # PIXELPACE_SYSLOG_ADDRESS (host:port, e.g. 192.0.2.10:514), exported in the
@@ -25,28 +36,71 @@ x-logging: &logging
     mode: non-blocking
     max-buffer-size: 4m
 
+x-database-url: &database-url postgres://pixelpace:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/pixelpace?sslmode=disable
+
 services:
+  caddy:
+    image: caddy:2.10-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      PIXELPACE_DOMAIN: ${PIXELPACE_DOMAIN:?set PIXELPACE_DOMAIN in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates and ACME account: keep this volume, or Caddy re-issues
+      # on every start and can hit Let's Encrypt's rate limits.
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+    restart: unless-stopped
+    logging: *logging
+
   app:
     image: trriplejay/pixelpace:${PIXELPACE_TAG:-latest}
     build: ..
     # The app reads its settings from this dotenv file, mounted where the
     # image's CONFIG_FILE points. PIXELPACE_CONFIG picks a different host
-    # file. The variables below override the file.
+    # file. The variables below override the file. No port is published:
+    # only Caddy reaches the app, over the project network.
     volumes:
       - ${PIXELPACE_CONFIG:-../.env}:/config/.env:ro
     environment:
       CONFIG_FILE: /config/.env
       PORT: "8080"
-    ports:
-      # Loopback only by default, for a reverse proxy on the same host (it
-      # must serve HTTPS: Web Bluetooth and Secure cookies require it). Set
-      # APP_BIND=0.0.0.0 to expose the port directly.
-      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8080}:8080"
+      APP_BASE_URL: https://${PIXELPACE_DOMAIN}
+      DATABASE_URL: *database-url
+      VALKEY_ADDR: valkey:6379
+      # Caddy is the one proxy in front of the app, so the client address in
+      # X-Forwarded-For is trusted for rate limiting and session metadata.
+      TRUSTED_PROXY_COUNT: "1"
     depends_on:
+      postgres:
+        condition: service_healthy
       valkey:
         condition: service_healthy
     # The app drains in-flight requests and race starts for up to 30s.
     stop_grace_period: 35s
+    restart: unless-stopped
+    logging: *logging
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: pixelpace
+      POSTGRES_DB: pixelpace
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "pixelpace", "-d", "pixelpace"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # Give Postgres time to checkpoint cleanly on shutdown.
+    stop_grace_period: 60s
     restart: unless-stopped
     logging: *logging
 
@@ -63,14 +117,57 @@ services:
     restart: unless-stopped
     logging: *logging
 
+  # Nightly pg_dump into ./backups, copied off-site when BACKUP_S3_BUCKET is
+  # set (see backup/backup-once.sh). Take one now with:
+  #   docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec backup backup-once
+  backup:
+    build: ./backup
+    environment:
+      PGHOST: postgres
+      PGUSER: pixelpace
+      PGDATABASE: pixelpace
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      BACKUP_TIME: ${BACKUP_TIME:-03:00}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      BACKUP_REMOTE_KEEP_DAYS: ${BACKUP_REMOTE_KEEP_DAYS:-30}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_PREFIX: ${BACKUP_S3_PREFIX:-pixelpace}
+      # rclone's "offsite" remote, configured entirely from the environment
+      # (an empty RCLONE_CONFIG means no config file).
+      RCLONE_CONFIG: ""
+      RCLONE_CONFIG_OFFSITE_TYPE: s3
+      RCLONE_CONFIG_OFFSITE_PROVIDER: Other
+      RCLONE_CONFIG_OFFSITE_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      RCLONE_CONFIG_OFFSITE_REGION: ${BACKUP_S3_REGION:-}
+      RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:-}
+      RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:-}
+      # The key needs no permission to create buckets.
+      RCLONE_CONFIG_OFFSITE_NO_CHECK_BUCKET: "true"
+    volumes:
+      - ./backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *logging
+
   # One-off: docker compose run --rm migrate [up|down 1|version]
   migrate:
     image: migrate/migrate:v4.18.3
     profiles: [tools]
-    # DATABASE_URL comes from the same config file the app reads.
-    env_file: ${PIXELPACE_CONFIG:-../.env}
+    environment:
+      DATABASE_URL: *database-url
     volumes:
       - ../db/migrations:/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
     entrypoint: ["sh", "-c", 'exec migrate -path /migrations -database "$$DATABASE_URL" "$$@"', "migrate"]
     command: ["up"]
     logging: *logging
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
+

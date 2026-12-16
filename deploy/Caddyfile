@@ -1,0 +1,7 @@
+# Caddy terminates HTTPS for PIXELPACE_DOMAIN, getting and renewing its
+# certificate automatically, and forwards everything to the app. Caddy
+# replaces any X-Forwarded-For a client sends with the client's real address,
+# which is why the app can trust one proxy (TRUSTED_PROXY_COUNT=1).
+{$PIXELPACE_DOMAIN} {
+	reverse_proxy app:8080
+}
